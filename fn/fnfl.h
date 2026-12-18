@@ -1,0 +1,513 @@
+#pragma once
+
+// The engine seam: everything the server needs from FNFL. Only fn/glue/ and the one server file that drives slots include
+// this header. It names no CUDA, ggml or llama type, so touching an engine header never rebuilds the server.
+
+#include "cache_settings.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct fnfl_engine;
+
+// the build's stamp, generated on every build: the source commit, "-dirty" appended when tracked files differ
+// from it ("unknown" outside a git tree). llama-server and fnfl-drive print it with --version ("fnfl: commit ...")
+const char * fnfl_build_commit();
+// the linked engine's name for the shell's banner ("fnfl" or "dsfl"; the server prints "<name>: commit ...")
+const char * fnfl_engine_name();
+
+enum fnfl_status : int32_t {
+    FNFL_OK = 0,
+    FNFL_NOT_BUILT = 1, // the engine does not run this yet (prefill and step)
+    FNFL_BAD_REQUEST = 2,
+    FNFL_ERROR = 3,
+    FNFL_CANCELLED = 4,  // the progress callback stopped a prefill at a chunk's end
+    FNFL_NO_CONTEXT = 5, // the shared KV pool cannot hold the slot's cells (every other slot active)
+};
+
+// the server's FNFL settings (STANDARDS "Switches": the engine prints them at startup). The test switches name
+// and end when merges with its checks recorded, unless its review keeps them as documented debug options.
+struct fnfl_config {
+    std::string draft_subset; // the draft's subset ID file (--fnfl-draft-subset)
+    std::string ple_table;    // the PLE table's residency, lazy or full (--fnfl-ple-table); empty: lazy
+    // (--fnfl-ple-warm on|off): a lazy table is read in (and locked when RAM allows) on a background thread
+    // once loaded; it expires when the engineer decides lazy residency keeps the warm as its only path
+    bool        ple_warm = true;
+    int32_t spec_d = 2;       // the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
+    // (--fnfl-small-read-rows N, 0 .. 8192; 0 off): beside writers a read of at most N rows runs in one step
+    int32_t     small_read_rows = 512;
+    // 's switch (--fnfl-draft-attention dense|sparse; empty: dense): the draft's attention over its cells; it
+    // 
+    std::string draft_attention;
+    bool check_state = false;      // TEST (--fnfl-check-state): the shell compares fnfl_slot_tokens after every call
+    std::vector<int32_t> test_eog; // TEST (--fnfl-test-eog ID): more end-of-generation IDs
+    int32_t test_fail_step = 0;    // TEST (--fnfl-test-fail-step K): step K of the next request fails once; 0 off
+    // (--fnfl-single-card N): both logical cards on device N with the expert cache; -1 off
+    int32_t single_card = -1;
+    int32_t expert_pool_mib = -1; // (--fnfl-expert-pool-mib): the cache's GPU pool; -1: free less the reserve
+    int32_t expert_cpu = -1;      // (--fnfl-expert-cpu): the CPU expert workers; -1: physical cores less one
+    bool cached_tp = false;       // (--fnfl-cached-tp): the two cards with the routed experts from the cache
+    bool kv_host = false;         // (--fnfl-kv-host, one device): the host-backed KV tier (fn/model/kv_tier.h)
+    int32_t device_cap_mib = -1;  // (--fnfl-device-cap-mib): a ceiling on the device's whole use; -1 none
+    // (--fnfl-expert-profile PATH, --fnfl-expert-profile-save PATH, --fnfl-expert-swap-overlap 0|1; expire at
+    // ): the cache's boot ranking (a STRP file; empty: expert order), where it saves the learned
+    // ranking (when a prompt starts after decode rounds, and at exit), the swaps' overlap
+    std::string expert_profile;
+    std::string expert_profile_save;
+    bool expert_swap_overlap = true;
+    // TEST ( part 4; DSFL): --fnfl-dsk 0|1 (0: every pass on the old layer path), --fnfl-dsk-graphs 0|1 (0: the
+    // dsk passes eager), --fnfl-stage-times PATH (the leader's per-pass host times, CSV); 
+    bool dsk = true;
+    bool dsk_graphs = true;
+    std::string stage_times;
+    // A1 and A2 (DSFL's front box; the stage takes the same as --drafter-box, --reserve-mib, --prompt-half,
+    // prompt-floor-mib and --dspark-keep): --fnfl-drafter-box back|front (the drafter's box, both boxes alike),
+    // fnfl-reserve-mib N (left free a card), --fnfl-prompt-half N (the bulk prompt path's half, a multiple of 128 up
+    // to 2,048; 0: the workspace's choice), --fnfl-prompt-floor-mib N (the free memory a half's choice leaves) and
+    // fnfl-dspark-keep PATH (the drafter's keep mask, with --fnfl-drafter-box front)
+    bool dsfl_drafter_front = false;
+    int32_t dsfl_reserve_mib = 1024;
+    int32_t dsfl_prompt_half = 0;
+    int32_t dsfl_prompt_floor_mib = 384;
+    std::string dsfl_dspark_keep;
+    int32_t engram_ram_gib = -1; // (--engram-ram-gib, DSFL's front): Engram's rows in RAM, GiB; -1 the default
+    int32_t dsfl_prompt_loan_mib = -1; // C3 (--prompt-loan-gib): the prompt loan, MiB a card; -1 the default
+    // the settings of fn/cache_settings.h as given (each server spelling, --fnfl-expert-<name> or
+    // fnfl-kv-<name>, and its text, checked by the argument parser), parsed again by fnfl_load as the driver parses
+    // its own (--fnfl-expert-executor among them); --fnfl-expert-reserve-mib, --ex-reserve-mib's server form
+    std::vector<std::pair<std::string, std::string>> settings;
+    int32_t expert_reserve_mib = 768;
+    // (--fnfl-kv-format bf16|q8; empty: the default, fnfl_kv_format): the target KV's format. q8 serves
+    // resident TP on two cards only; with more than one slot the KV pool is then n_ctx cells (each slot's context
+    // stays at most the training context)
+    std::string kv_format;
+    // (--fnfl-split-layer K, 2 .. 47; 0: one box): the split across two boxes, resident TP on each. This server
+    // is the leader, the front (layers 0 .. K - 1, the embeddings), connecting to its follower, `fnfl-drive stage`
+    // (the back: layers K .. 47, the head and the draft), at split_addr:split_port (--fnfl-split-addr IP,
+    // fnfl-split-port P). Up to eight slots in two pipelined groups. split_commit, split_digest (--fnfl-split-commit,
+    // fnfl-split-digest): X-HELLO's source commit and device-code digest, the launch script's
+    int32_t                                          split_layer = 0;
+    std::string                                      split_addr  = "10.0.0.2";
+    int32_t                                          split_port  = 13371;
+    std::string                                      split_commit;
+    std::string                                      split_digest;
+    // Stage B (--mmproj PATH): the vision projector (the Qwen3-VL merger FNFL supports; another is refused at
+    // load). Its classes are reserved on the box that embeds (the split's front: in the unused other-reader arena);
+    // the split's follower then runs with --image-planes (X-HELLO's settings carry it). Empty: text only
+    std::string                                      mmproj;
+};
+
+// Default KV format: the target KV's format from c alone (its kv_format
+// and its --fnfl-single-card, --fnfl-cached-tp and --fnfl-kv-host settings), no model or device touched. Not given: q8
+// on resident TP on two cards (Config A), bf16 on the others (not a refusal). Given: that value, q8 refused on the
+// others and any value but bf16 or q8 refused (false, err set). line: the startup line's text, "q8 (default)", "bf16
+// (default: <config> has no q8)", "q8" or "bf16".
+struct fnfl_kv_choice {
+    bool q8 = false;
+    std::string line;
+};
+bool fnfl_kv_format(const fnfl_config & c, fnfl_kv_choice & out, std::string & err);
+
+// the settings fnfl_load takes from c (c.settings, then the scope check: a cache setting needs
+// fnfl-single-card or --fnfl-cached-tp, a K/V one --fnfl-kv-host); text: their read-back (startup's lines) and
+// the request lines' JSON. No model or device is touched.
+bool fnfl_settings(const fnfl_config & c, fn::settings::values & v, std::string & text, std::string & err);
+
+// the launch parameters the engine reads (the server's arguments, already parsed)
+struct fnfl_load_params {
+    std::string model_path; // the first GGUF shard; the others are found by its split name
+    std::string draft_path; // the MTP draft GGUF (required: speculation is the served path)
+    int32_t n_ctx = 0;      // total context over all slots, 0 for the model's training context
+    // slots: 1, or 's 2..4 on resident TP (no expert cache, no host KV), where n_ctx is the shared KV pool's cells
+    // and every slot's logical context (a lone user has all of it); or MXMU1's 2 on one card with the host-backed KV,
+    // each slot's own history of n_ctx cells in host memory (no pool: pool_cells 0)
+    int32_t n_parallel = 1;
+    int32_t n_batch = 0;
+    int32_t n_ubatch = 0;
+    std::vector<int32_t> eog_ids; // the vocabulary's end-of-generation IDs (the tokenizer's is_eog set)
+    fnfl_config config;
+    // the launch sampling until a request sets its own (the server's --temp, --top-k, --top-p, --min-p)
+    float temperature = 1.0f;
+    int32_t top_k = 20;
+    float top_p = 0.95f;
+    float min_p = 0.05f;
+};
+
+// a request's sampling and token budget , set before its prefill
+struct fnfl_sampling {
+    uint64_t seed = 0; // with request 0: the same request and seed give the same tokens
+    float temperature = 1.0f;
+    int32_t top_k = 20;
+    float top_p = 0.95f;
+    float min_p = 0.05f;
+    int32_t max_tokens = -1; // the request's n_predict; -1: unlimited, which becomes the context room
+    int32_t n_ctx = 0;       // the shell's slot context (the room is n_ctx less the tokens the slot holds)
+    bool ignore_eos = false; // VBENCH: end only at the budget; an end-of-generation token is returned (vLLM's)
+    int32_t dspark = -1;     // DSFL : -1 the server's default (DSpark when the back box holds it), 0 off, 1 on
+    int32_t draft_window = -1; // DSFL: -1 the server's default (the cost rule), 0 Maya's cut, 1 the cost rule
+    int32_t lookup = -1;       // DSFL: -1 the server's default (on), 0 off, 1 on: prompt lookup's proposals
+    // TEST ( L1 (a), L2's frozen points): 1 freezes both boxes' cache swaps from
+    // this request on (fnfl_test_phase), 0 lets them run, -1 as is
+    int32_t test_freeze = -1;
+    // GLFL16 thinking budget (the request's, or the server's --reasoning-budget): the reasoning tokens this assistant
+    // turn may generate (-1: unlimited), the model's opening and closing sequences (its chat template's reasoning tags,
+    // tokenized by the shell) and whether the prompt ends inside reasoning. At the budget the engine feeds the closing
+    // sequence through the model as generated tokens, then generates the answer (fn/runtime/think_budget.h)
+    int32_t reasoning_budget = -1;
+    std::vector<int32_t> think_open, think_close;
+    // C2: the other sequences the model's parser ends reasoning with (Qwen's <tool_call>): natural ends, never forced
+    std::vector<std::vector<int32_t>> think_ends;
+    bool think_open_at_start = false;
+    // the vocabulary's tokens that are not whole UTF-8 characters (fnfl_think_utf8_entry, ascending by token;
+    // the shell's, shared by its requests): a budget spent inside a character waits for its bytes, at most 3 tokens
+    std::shared_ptr<const std::vector<uint32_t>> think_utf8;
+};
+
+// what the server reports and renders with, read from the GGUF on the CPU
+struct fnfl_model_meta {
+    std::string arch;
+    std::string name;
+    std::string chat_template;          // tokenizer.chat_template, empty for none
+    std::string chat_template_tool_use; // tokenizer.chat_template.tool_use, empty for none
+    std::string format_name;            // the file type, as llama.cpp names it
+    int32_t n_ctx_train = 0;
+    int32_t n_embd = 0;
+    uint64_t n_params = 0; // over all shards
+    uint64_t size = 0;     // tensor bytes over all shards
+
+    int32_t n_ctx_slot = 0; // the engine's context per slot, from the launch parameters
+    // the slots, and with more than one the shared KV pool's physical cells (every slot's logical context is
+    // n_ctx_slot, the pool's whole capacity) and its page
+    int32_t n_slots = 1;
+    int64_t pool_cells = 0;
+    int32_t pool_page_cells = 0;
+};
+
+// one step's result: the 1-16 accepted tokens (a verify lane of up to 16 rows), and whether the slot's
+// generation ended (an end-of-generation token)
+struct fnfl_step_result {
+    int32_t tokens[16] = {};
+    int32_t n_tokens = 0;
+    bool end = false;
+    int32_t n_draft = 0;          // DSFL : the proposals this step verified
+    int32_t n_draft_accepted = 0; // of them, accepted
+    // GLFL16 thinking budget: the reasoning tokens tokens[i] added to the request's count (think_add[i]; 0 without a
+    // budget) and whether it was a closing token the budget forced (bit i of think_forced)
+    int32_t think_add[16] = {};
+    uint32_t think_forced = 0;
+    // the reasoning tokens tokens[i] added past the budget to finish a UTF-8 character (not counted in it)
+    int32_t think_extra[16] = {};
+};
+
+// a token's entry in fnfl_sampling::think_utf8 from its bytes (as the shell renders it); 0 for whole UTF-8
+// characters, which the table leaves out
+uint32_t fnfl_think_utf8_entry(int32_t token, const char * bytes, size_t n);
+
+const char * fnfl_status_str(fnfl_status status);
+
+// returns nullptr and sets err on failure; meta is filled on success
+fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err);
+
+// the request's options, between requests and before its prefill; refused (FNFL_BAD_REQUEST) with the reason in err
+fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sampling & params, std::string & err);
+
+// a prefill's progress, called on the caller's thread at the end of every chunk but the last. from: where the
+// prefill started (the kept or restored prefix); done: the prompt tokens the slot then holds; total: the whole prompt.
+// Returning false stops the prefill there (FNFL_CANCELLED).
+using fnfl_progress = bool (*)(void * user, int32_t from, int32_t done, int32_t total);
+
+// a slot's new tokens, after the n_reuse tokens of its cached prefix. n_processed (optional): the tokens the engine
+// processed: n_tokens for a pure extension, n_reuse + n_tokens - c when it restored the checkpoint at c and re-prefilled
+// from it (c = 0: from token 0). n_tokens = 0 (n_reuse >= 1) processes the last kept token again .
+// progress (optional) is called after each chunk; when it stops the prefill the call returns FNFL_CANCELLED and
+// n_processed is the number of prompt tokens the slot keeps (the next prefill restores a checkpoint at or below it)
+fnfl_status fnfl_prefill(fnfl_engine * engine, int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
+                         int32_t * n_processed = nullptr, fnfl_progress progress = nullptr, void * user = nullptr);
+
+fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & result);
+
+// FMU2: one step of each of n distinct slots (1..4) at once: the slots whose step is speculative at d = 4 take their
+// verify rounds as one joint round when two or more do (resident TP), every other slot's step alone; each slot's
+// tokens are those of its fnfl_step. results[k], status[k] and (on a failure) errors[k] are slots[k]'s. Returns
+// FNFL_BAD_REQUEST for no engine or arrays, else FNFL_OK (each slot's outcome in status[k]).
+fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t n, fnfl_step_result * results,
+                            fnfl_status * status, std::string * errors);
+
+// the engine is the split's leader (fnfl_config::split_layer)
+bool        fnfl_is_split(const fnfl_engine * engine);
+// (the split): one turn of the two-group pipeline over the generating slots (1 .. 8, distinct): each idle group
+// with members begins (its front rounds and its send to the follower), then the older group in flight ends (its
+// answers applied). done[k]: slots[k]'s step finished in this call (results[k], status[k], errors[k] then its);
+// false while its group is in flight. Every other call naming a slot whose group is in flight ends that group first.
+// Returns FNFL_BAD_REQUEST for no split engine or arrays, else FNFL_OK
+fnfl_status fnfl_step_pipe(fnfl_engine *      engine,
+                           const int32_t *    slots,
+                           int32_t            n,
+                           fnfl_step_result * results,
+                           fnfl_status *      status,
+                           std::string *      errors,
+                           bool *             done);
+
+// a named NVTX range on the calling thread, so an nsys capture attributes the shell's host phases beside the
+// engine's (nothing happens without a tool attached); fnfl_range_scope pushes at construction and pops at its end
+void fnfl_range_push(const char * name);
+void fnfl_range_pop();
+
+struct fnfl_range_scope {
+    explicit fnfl_range_scope(const char * name) { fnfl_range_push(name); }
+
+    ~fnfl_range_scope() { fnfl_range_pop(); }
+
+    fnfl_range_scope(const fnfl_range_scope &)             = delete;
+    fnfl_range_scope & operator=(const fnfl_range_scope &) = delete;
+};
+
+// keep the slot's first n_keep tokens (cancellation and prefix reuse)
+fnfl_status fnfl_truncate(fnfl_engine * engine, int32_t slot, int32_t n_keep);
+
+// the reason of the engine's last failed call (a failed step ends its request with it)
+std::string fnfl_last_error(const fnfl_engine * engine);
+
+// TEST (--fnfl-check-state): the tokens the slot's state holds and its pending token (-1: none)
+fnfl_status fnfl_slot_tokens(const fnfl_engine * engine, int32_t slot, std::vector<int32_t> & tokens,
+                             int32_t & pending);
+
+// TEST (DSFL, ; dsfl-drive generate's phases): dump 1/0 turns the follower's --dump-logits records on or off;
+// profile 1 starts and 0 stops the CUDA profiler's capture range on both boxes (nsys --capture-range=cudaProfilerApi);
+// 1 leaves either as it is; counts 1 marks both boxes' routing counts and 2 saves those since the mark to each box's
+// counts file + ".continue" (0 as is), 3 appends slot 0's state digest on each box to its DSFL_BULK_STATE file;
+// freeze 1 freezes both boxes' cache swaps (those in flight applied first), 0 lets
+// them run, -1 as is. FNFL's engine does not serve it
+fnfl_status fnfl_test_phase(fnfl_engine * engine, int32_t dump, int32_t profile, int32_t counts, int32_t freeze,
+                            std::string & err);
+
+void fnfl_release(fnfl_engine * engine);
+
+// a multi-slot engine's reads as jobs (the server's two-user scheduling, 's port) ----
+// superfast's llama_decode_job_* applied to a slot's whole read: begin prepares it, step advances it by layer groups of
+// its chunk in progress (FNFL's chunk: chunk partition, the --parallel 1 path's), cancel stops it at a chunk's end.
+
+enum fnfl_read_status : int32_t {
+    FNFL_READ_YIELDED    = 0,  // the chunk has more groups
+    FNFL_READ_CHUNK_DONE = 1,  // the chunk is joined, committed, published and checkpointed; the read has more chunks
+    FNFL_READ_DONE       = 2,  // the last chunk, the draft catch-up and the head are done: the slot can step
+    FNFL_READ_CANCELLED  = 3,  // stopped at a chunk's end (or before any chunk); completed chunks kept
+    FNFL_READ_ERROR      = 4,  // a step failed (fnfl_last_error); the slot re-reads from token 0 or a checkpoint
+    FNFL_READ_FRONT_DONE = 5,  // (the split): the front's read ended, the back's halves are out (fnfl_read_poll)
+};
+
+// who else has model work when a read step runs (resident TP; elsewhere every step is shared): lone, nobody (the
+// chunk in one step, chunk kernel order); writers, generating slots (1-layer groups, the chunk's end and its finish
+// steps of their own); shared, other readers only (groups of fnfl_set_read_group's layers). Fixed per chunk at its
+// start
+enum fnfl_read_mode : int32_t {
+    FNFL_READ_SHARED = 0,
+    FNFL_READ_WRITERS = 1,
+    FNFL_READ_LONE = 2,
+};
+
+// piece 4: a read's units on one box: units, the steps that ran them and the most in one, the units run with no
+// writer step pending (floor), the smallest and largest piece's rows, the units' GPU time and the floor's, B (the mean
+// over the steps with a known budget; -1: none), the box's read job service, and whether 1,024-row pieces were above
+// B. item 12: budget_misses, the halves kept whole whose largest unit was predicted over B. : P, the budgeted
+// steps whose budget was zero or unknown, and the box's pacing over the read: its decisions, the writers' completion
+// gaps (the longest, the overruns of P and their reasons: no read on this box, budgeted units, the minimum unit, a
+// small read whole, the follower's idle drain; the overruns' excess over P)
+struct fnfl_read_units {
+    int64_t units = 0;
+    int32_t steps = 0, most = 0, floor_units = 0, piece_min = 0, piece_max = 0, budget_misses = 0;
+    double  gpu_ms = 0, floor_ms = 0, budget_ms = -1, service_ms = 0;
+    bool    below_floor = false;
+    int32_t pause_ms = 0, budget_zero = 0, budget_unknown = 0;
+    int64_t pace_steps = 0, pace_known = 0, pace_zero = 0, pace_unknown = 0, completions = 0, gaps = 0, over = 0;
+    int64_t over_none = 0, over_budgeted = 0, over_minimum = 0, over_small = 0, over_idle = 0;
+    double  longest_gap_ms = 0, over_ms = 0;
+};
+
+// a slot's read as the scheduler sees it
+struct fnfl_read_report {
+    bool live = false;     // prepared and not ended
+    bool cancel = false;   // its cancellation is pending
+    int32_t total = 0;     // the read's tokens (the whole prompt)
+    int32_t from = 0;      // where it started (the kept or restored prefix)
+    int32_t committed = 0; // the prompt tokens the slot's state holds now (completed chunks)
+    int32_t chunk = 0, chunks = 0;
+    int32_t next_rows = 0; // the rows of the chunk in progress or next
+    bool in_chunk = false; // a chunk is in progress (its groups so far complete)
+    int32_t lane = -1;     // its lane: 0 the main arena, 1 the other-reader lane
+    int32_t group = 0, groups = 0, layers = 0;
+    int64_t groups_done = 0; // groups submitted and completed (a step returns with its work complete)
+    int32_t steps = 0, chunks_done = 0, checkpoints = 0;
+    double service_ms = 0, longest_step_ms = 0; // host clock around the read's steps
+    double last_group_ms = -1;                  // the last step's time a group, -1 at a chunk's start or end
+    fnfl_read_units here, back;  // this box's (the front on the split) and the back's units
+};
+
+// the shared KV pool
+struct fnfl_pool_report {
+    bool on = false;
+    int32_t pages = 0, page_cells = 0, free_pages = 0, reclaims = 0;
+    int64_t capacity_cells = 0;
+    int32_t mapped[8]      = {};  // up to eight slots on the split
+    bool    busy[8]        = {};
+};
+
+// a slot's read prepared: the input owned, the reuse decided and executed (a pure extension, the slot's latest
+// matching checkpoint restored, or a reset), the chunk plan made and the pool's pages for the prompt and its next step
+// mapped (an idle slot reclaimed when the pool is full). 0: prepared; 1: the context or the pool cannot hold it (the
+// slot's state unchanged); -1: invalid (fnfl_last_error). n_processed (optional) as fnfl_prefill's
+int32_t fnfl_read_begin(fnfl_engine * engine, int32_t slot, const int32_t * tokens, int32_t n_tokens, int32_t n_reuse,
+                        int32_t * n_processed = nullptr);
+// up to n_groups layer groups of the read's chunk in progress (or of its next chunk, started now in the main arena
+// when free, else in the other-reader lane when it fits; fnfl_lane_rows), complete on both cards when it returns
+fnfl_read_status fnfl_read_step(fnfl_engine * engine, int32_t slot, int32_t n_groups,
+                                fnfl_read_mode mode = FNFL_READ_SHARED);
+// the writers' pause target P (ms, 10 .. 1,000; the server's --fnfl-writer-pause-ms and POST /props
+// tu.writer_pause_ms): false and unchanged outside that range. The next read-step decision on each box takes it
+bool             fnfl_writer_pause_valid(int64_t pause_ms);
+bool             fnfl_set_writer_pause(fnfl_engine * engine, int32_t pause_ms);
+int32_t          fnfl_writer_pause(const fnfl_engine * engine);
+// the prompt path's unit graphs (capture once, replay by parameter update; default on), process-wide; on the
+// split the back follows at its next read (the read command carries it). The server's POST /props prompt_graphs
+void             fnfl_set_prompt_graphs(bool on);
+bool             fnfl_prompt_graphs();
+// a read step beside writers (writers mode) under this box's writer-pause deadline (the latest start that keeps
+// every writer group's next completion within P of its last one, fn/runtime/pace.h): units while the next one's
+// prediction fits the budget, at least one (unknown budget: one). On the split the back budgets its own units from its
+// own deadline under the same P. Best effort: the minimum unit, a small read whole and prediction errors can overrun P
+fnfl_read_status fnfl_read_step_paced(fnfl_engine * engine, int32_t slot);
+
+// the last paced read step's decision on this box (the front on the split), for the server's iteration line
+struct fnfl_pace_report {
+    bool         known     = false;
+    double       budget_ms = -1, slack_ms = 0;
+    int32_t      pause_ms   = 0;
+    int32_t      group      = -1;
+    const char * phase      = "none";
+    bool         projected  = false;
+    double       since_c_ms = -1, f_ms = -1, b_ms = -1;  // C as now less C (ms); F and B (-1: unknown)
+    const char * why = "";
+};
+
+bool             fnfl_pace_last(const fnfl_engine * engine, fnfl_pace_report & out);
+// (resident TP): now_slot's read has the main lane's turn in progress or starting next, next_slot's read follows
+// it (-1: none); next's next chunk is staged ahead on the staging thread. Never waits; false: a CUDA failure
+bool fnfl_read_prefetch(fnfl_engine * engine, int32_t now_slot, int32_t next_slot);
+// resident TP (the KV pool on two cards, no expert cache, no host KV): the presence-based paths apply
+bool fnfl_resident_tp(const fnfl_engine * engine);
+// item 9 (the split): a slot whose read returned FNFL_READ_FRONT_DONE: ready when every back half has answered
+// (never waits), then its end from poll: DONE, CANCELLED or ERROR (FRONT_DONE while not ready). The front is free
+// meanwhile: another slot's read may step
+bool             fnfl_read_ready(fnfl_engine * engine, int32_t slot);
+fnfl_read_status fnfl_read_poll(fnfl_engine * engine, int32_t slot);
+// marks the read's cancellation and returns; its next steps finish the chunk in progress, then CANCELLED
+void fnfl_read_cancel(fnfl_engine * engine, int32_t slot);
+bool fnfl_read_info(const fnfl_engine * engine, int32_t slot, fnfl_read_report & info);
+// the layers a group of the chunks that start after the call (1 .. 48)
+bool fnfl_set_read_group(fnfl_engine * engine, int32_t n_layers);
+// the largest chunk a lane runs (0 rows: no such lane) and the slot with a chunk in progress there (-1: none)
+int32_t fnfl_lane_rows(const fnfl_engine * engine, int32_t lane);
+int32_t fnfl_lane_owner(const fnfl_engine * engine, int32_t lane);
+// the shell released the slot (its request ended or was cancelled): idle, its pages reclaimable
+fnfl_status fnfl_release_slot(fnfl_engine * engine, int32_t slot);
+// piece 5 ('s): the slot's rotary position offset for its later rows, between its requests (both boxes on
+// the split); each rotary position is then its cell plus off. Text keeps 0, the default
+fnfl_status      fnfl_set_pos_offset(fnfl_engine * engine, int32_t slot, int32_t off);
+// the tokens the engine holds for the slot (fewer than the shell's after a reclaim: the shell keeps that prefix)
+int32_t fnfl_slot_held(const fnfl_engine * engine, int32_t slot);
+bool fnfl_pool(const fnfl_engine * engine, fnfl_pool_report & out);
+
+// (F16P4): cumulative DSFL speculative & prefix-checkpoint telemetry for /metrics
+struct fnfl_dsfl_metrics {
+    int64_t rounds = 0;
+    int64_t drafted_tokens = 0;
+    int64_t accepted_tokens = 0;
+    int64_t lookup_drafts = 0;
+    int64_t lookup_accepts = 0;
+    int64_t lookup_rounds = 0;
+    int64_t dspark_drafts = 0;
+    int64_t dspark_accepts = 0;
+    int64_t checkpoint_saves = 0;
+    int64_t checkpoint_hits = 0;
+    int64_t checkpoint_restored_tokens = 0;
+};
+bool fnfl_metrics(const fnfl_engine * engine, fnfl_dsfl_metrics & out);
+
+// the slow-wait trace (fn/xchg/slow.h). Its lines go to sink (the server's log, for its timestamps; nullptr:
+// stderr), and print only while a slot generates: the shell gives the generating slots each turn (a bit a slot)
+void fnfl_trace_sink(void (*sink)(const char * line));
+void fnfl_trace_writers(uint64_t mask);
+
+// Stage B: images ----
+// An image in a prompt is a run of nx ny cells, each holding fnfl_image_token (the chat template's vision start and
+// end tokens around it are text). The shell decodes nothing itself: fnfl_image_prepare checks, decodes, resizes and
+// cuts the image (CPU, any thread) and gives its grid; the shell writes nx ny image tokens where the template's image
+// goes and passes each image's first cell with the read. Every read passes all of its prompt's images, in absolute
+// cells of the whole prompt (the kept n_reuse tokens, then the new ones): the engine keys its reuse and checkpoints by
+// each image's content, so a prompt whose images differ from the slot's is read again from the first that differs.
+struct fnfl_image;
+
+int32_t fnfl_image_token();
+
+// the request limits for untrusted images: encoded bytes, decoded pixels (checked from the header before any pixel is
+// decoded), the widest side, and images a request; JPEG and PNG only
+struct fnfl_image_limits {
+    int64_t max_bytes   = 20000000;
+    int64_t max_decoded = 50000000;
+    int32_t max_side    = 46000;
+    int32_t max_images  = 8;
+};
+
+struct fnfl_image_info {
+    int32_t nx = 0, ny = 0;         // its tokens across and down (nx ny cells in the prompt)
+    int32_t width = 0, height = 0;  // decoded
+    int32_t resized_w = 0, resized_h = 0;
+    // DSFL : the image's span in the prompt, cells image tokens in place of the template's one image token
+    // (DeepSeek's span holds start, newline and end cells besides the nx ny image cells); 0: FNFL's form, the
+    // template's vision start and end tokens around nx ny cells
+    int32_t cells = 0;
+};
+
+// nullptr with err set when the image is refused (a request error: too large, not JPEG or PNG, corrupt, ...); else a
+// handle the shell frees with fnfl_image_free whenever it likes (a read keeps what it needs)
+fnfl_image * fnfl_image_prepare(const uint8_t *           data,
+                                size_t                    n,
+                                const fnfl_image_limits & limits,
+                                fnfl_image_info &         info,
+                                std::string &             err);
+void         fnfl_image_free(fnfl_image * image);
+
+// the engine reads images (a projector loaded with --mmproj)
+bool fnfl_vision(const fnfl_engine * engine);
+
+struct fnfl_prompt_image {
+    int64_t            cell  = 0;  // its first cell in the whole prompt
+    const fnfl_image * image = nullptr;
+};
+
+// fnfl_prefill and fnfl_read_begin with the prompt's images (n_images 0: as those). Refused (FNFL_BAD_REQUEST, or -1)
+// without a projector, for images whose cells do not hold the image token or overlap, and when the prompt's last
+// partial QSA block holds an image row (at least the tokens the error names must follow the last image; chat
+// templates always do)
+fnfl_status fnfl_prefill_images(fnfl_engine *             engine,
+                                int32_t                   slot,
+                                const int32_t *           tokens,
+                                int32_t                   n_tokens,
+                                int32_t                   n_reuse,
+                                const fnfl_prompt_image * images,
+                                int32_t                   n_images,
+                                int32_t *                 n_processed = nullptr,
+                                fnfl_progress             progress    = nullptr,
+                                void *                    user        = nullptr);
+int32_t     fnfl_read_begin_images(fnfl_engine *             engine,
+                                   int32_t                   slot,
+                                   const int32_t *           tokens,
+                                   int32_t                   n_tokens,
+                                   int32_t                   n_reuse,
+                                   const fnfl_prompt_image * images,
+                                   int32_t                   n_images,
+                                   int32_t *                 n_processed = nullptr);

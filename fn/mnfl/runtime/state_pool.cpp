@@ -3,11 +3,34 @@
 #include "fn/mnfl/loader/quant_gpu.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
+#include <fstream>
 
 namespace fn::mnfl::runtime {
 
-pool_vram_estimate estimate_pool_vram(stage_role role, int32_t pp_split, int32_t n_slots, int32_t ctx_per_slot, bool fp8_kv) {
+namespace {
+
+bool read_proc_mem_available_bytes(uint64_t & out_bytes) {
+    std::ifstream f("/proc/meminfo");
+    if (!f) return false;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line.c_str() + 13, "%llu", &kb) == 1) {
+                out_bytes = static_cast<uint64_t>(kb) * 1024ULL;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+pool_vram_estimate estimate_pool_vram(stage_role role, int32_t pp_split, int32_t n_slots, int32_t ctx_per_slot,
+                                      bool fp8_kv, bool kv_host, int32_t kv_cache_num_sets) {
     pool_vram_estimate e{};
     const int32_t lo = (role == stage_role::back) ? pp_split : 0;
     const int32_t hi = (role == stage_role::front) ? pp_split : n_blocks;
@@ -17,14 +40,24 @@ pool_vram_estimate estimate_pool_vram(stage_role role, int32_t pp_split, int32_t
         else ++n_mqa;
     }
     const uint64_t total_cells = static_cast<uint64_t>(n_slots) * static_cast<uint64_t>(ctx_per_slot);
-    const uint64_t kv_row      = fp8_kv ? static_cast<uint64_t>(fp8_kv_row_bytes) : 1024ULL;
+    const int32_t  n_mtp       = (role == stage_role::back || role == stage_role::standalone) ? 1 : 0;
 
-    e.kv_bytes_per_card  = static_cast<uint64_t>(n_mqa) * total_cells * kv_row;
-    e.idx_bytes_per_card = static_cast<uint64_t>(n_mqa) * total_cells * static_cast<uint64_t>(fp8_idx_row_bytes);
-    if (role == stage_role::back || role == stage_role::standalone) {
-        // Back / Standalone also holds 1 MTP Sparse MQA layer (always FP16 1024B KV + 132B fp8_indexer).
-        e.kv_bytes_per_card  += total_cells * 1024ULL;
-        e.idx_bytes_per_card += total_cells * static_cast<uint64_t>(fp8_idx_row_bytes);
+    if (kv_host) {
+        // All (n_mqa + n_mtp) * layers share uniform 528 B/row fp8_ds_mla in single-copy pinned host RAM,
+        // while VRAM holds idx_buf (132 B/row) + 8-way set-associative hot-row cache per * layer.
+        const uint64_t n_kv_layers = static_cast<uint64_t>(n_mqa + n_mtp);
+        e.kv_bytes_per_card        = n_kv_layers * kernels::sparse_mqa_cache::hot_cache_vram_bytes(kv_cache_num_sets);
+        e.idx_bytes_per_card       = n_kv_layers * total_cells * static_cast<uint64_t>(fp8_idx_row_bytes);
+        e.host_kv_bytes            = n_kv_layers * total_cells * static_cast<uint64_t>(fp8_kv_row_bytes);
+    } else {
+        const uint64_t kv_row = fp8_kv ? static_cast<uint64_t>(fp8_kv_row_bytes) : 1024ULL;
+        e.kv_bytes_per_card   = static_cast<uint64_t>(n_mqa) * total_cells * kv_row;
+        e.idx_bytes_per_card  = static_cast<uint64_t>(n_mqa) * total_cells * static_cast<uint64_t>(fp8_idx_row_bytes);
+        if (n_mtp > 0) {
+            // Back / Standalone resident mode: MTP Sparse MQA layer stays FP16 1024B KV + 132B fp8_indexer.
+            e.kv_bytes_per_card  += total_cells * 1024ULL;
+            e.idx_bytes_per_card += total_cells * static_cast<uint64_t>(fp8_idx_row_bytes);
+        }
     }
     const uint64_t gdp_per_seq_layer =
         static_cast<uint64_t>(kernels::gdp_verify_slots) *
@@ -93,21 +126,38 @@ void slot_book::append(int32_t slot, const int32_t * toks, int32_t n) {
 }
 
 bool state_pool::init(stage_role stage, int32_t split, int32_t dev0, int32_t dev1,
-                      int32_t num_slots, int32_t ctx, bool use_fp8_kv, std::string & err) {
+                      int32_t num_slots, int32_t ctx, bool use_fp8_kv, std::string & err,
+                      bool use_kv_host, int32_t kv_cache_sets) {
     release();
     if (num_slots <= 0 || num_slots > max_slots || ctx <= 0 || split <= 0 || split >= n_blocks) {
         err = "state_pool::init: invalid slots/ctx/split";
         return false;
     }
-    role         = stage;
-    pp_split     = split;
-    block_begin  = (stage == stage_role::back) ? split : 0;
-    block_end    = (stage == stage_role::front) ? split : n_blocks;
-    n_slots      = num_slots;
-    ctx_per_slot = ctx;
-    fp8_kv       = use_fp8_kv;
-    devs[0]      = dev0;
-    devs[1]      = dev1;
+    if (use_kv_host) {
+        if (stage != stage_role::standalone) {
+            err = "state_pool::init: --mnfl-kv-host is only supported in standalone TP2 mode";
+            return false;
+        }
+        if (!use_fp8_kv) {
+            err = "state_pool::init: --mnfl-kv-host requires fp8_ds_mla KV format";
+            return false;
+        }
+        if (kv_cache_sets < 64) {
+            err = "state_pool::init: kv_cache_sets must be >= 64";
+            return false;
+        }
+    }
+    role              = stage;
+    pp_split          = split;
+    block_begin       = (stage == stage_role::back) ? split : 0;
+    block_end         = (stage == stage_role::front) ? split : n_blocks;
+    n_slots           = num_slots;
+    ctx_per_slot      = ctx;
+    fp8_kv            = use_fp8_kv;
+    kv_host           = use_kv_host;
+    kv_cache_num_sets = use_kv_host ? kv_cache_sets : 0;
+    devs[0]           = dev0;
+    devs[1]           = dev1;
 
     const int32_t n_local = block_end - block_begin;
     block_to_gdp.assign(static_cast<size_t>(n_local), -1);
@@ -122,6 +172,39 @@ bool state_pool::init(stage_role stage, int32_t split, int32_t dev0, int32_t dev
         }
     }
 
+    if (use_kv_host) {
+        // Single-copy pinned host KV allocation (1 buffer per * layer), guarded by /proc/meminfo MemAvailable.
+        const size_t layer_host_bytes =
+            static_cast<size_t>(n_slots) * static_cast<size_t>(ctx_per_slot) * static_cast<size_t>(fp8_kv_row_bytes);
+        const uint64_t total_host_bytes = static_cast<uint64_t>(n_mqa + 1) * static_cast<uint64_t>(layer_host_bytes);
+        if (total_host_bytes >= (256ULL << 20)) {
+            uint64_t mem_avail = 0;
+            constexpr uint64_t kHostMargin = 4ULL << 30;
+            if (read_proc_mem_available_bytes(mem_avail) && mem_avail < total_host_bytes + kHostMargin) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                              "MNFL host RAM guard: need %.2f GiB pinned host KV + 4.00 GiB safety margin, "
+                              "but /proc/meminfo MemAvailable is %.2f GiB",
+                              static_cast<double>(total_host_bytes) / (1024.0 * 1024.0 * 1024.0),
+                              static_cast<double>(mem_avail) / (1024.0 * 1024.0 * 1024.0));
+                err = buf;
+                release();
+                return false;
+            }
+        }
+        host_kv_trunk.assign(static_cast<size_t>(n_mqa), nullptr);
+        for (int32_t m = 0; m < n_mqa; ++m) {
+            if (!kernels::host_kv_alloc_pinned(layer_host_bytes, &host_kv_trunk[static_cast<size_t>(m)], err)) {
+                release();
+                return false;
+            }
+        }
+        if (!kernels::host_kv_alloc_pinned(layer_host_bytes, &host_kv_mtp, err)) {
+            release();
+            return false;
+        }
+    }
+
     for (int32_t c = 0; c < 2; ++c) {
         gdp_pools[static_cast<size_t>(c)].reserve(static_cast<size_t>(n_gdp));
         for (int32_t g = 0; g < n_gdp; ++g) {
@@ -132,12 +215,29 @@ bool state_pool::init(stage_role stage, int32_t split, int32_t dev0, int32_t dev
         mqa_caches[static_cast<size_t>(c)].reserve(static_cast<size_t>(n_mqa));
         for (int32_t m = 0; m < n_mqa; ++m) {
             auto p = std::make_unique<kernels::sparse_mqa_cache>();
-            if (!p->init(devs[c], n_slots, ctx_per_slot, fp8_kv, err)) { release(); return false; }
+            if (use_kv_host) {
+                if (!p->init_host_kv(devs[c], n_slots, ctx_per_slot, kv_cache_sets,
+                                     host_kv_trunk[static_cast<size_t>(m)], /*writer=*/(c == 0), err)) {
+                    release();
+                    return false;
+                }
+            } else {
+                if (!p->init(devs[c], n_slots, ctx_per_slot, fp8_kv, err)) { release(); return false; }
+            }
             mqa_caches[static_cast<size_t>(c)].push_back(std::move(p));
         }
         if (stage == stage_role::back || stage == stage_role::standalone) {
             auto mp = std::make_unique<kernels::sparse_mqa_cache>();
-            if (!mp->init(devs[c], n_slots, ctx_per_slot, /*use_fp8_kv=*/false, err)) { release(); return false; }
+            if (use_kv_host) {
+                // Uniform 528 B/row fp8_ds_mla for MTP cache under --mnfl-kv-host.
+                if (!mp->init_host_kv(devs[c], n_slots, ctx_per_slot, kv_cache_sets,
+                                      host_kv_mtp, /*writer=*/(c == 0), err)) {
+                    release();
+                    return false;
+                }
+            } else {
+                if (!mp->init(devs[c], n_slots, ctx_per_slot, /*use_fp8_kv=*/false, err)) { release(); return false; }
+            }
             mtp_cache[static_cast<size_t>(c)] = std::move(mp);
         }
     }
@@ -148,7 +248,7 @@ bool state_pool::init(stage_role stage, int32_t split, int32_t dev0, int32_t dev
     ckpt_saves  = 0;
     ckpt_hits   = 0;
     ckpt_misses = 0;
-    vram = estimate_pool_vram(stage, pp_split, n_slots, ctx_per_slot, fp8_kv);
+    vram = estimate_pool_vram(stage, pp_split, n_slots, ctx_per_slot, fp8_kv, use_kv_host, kv_cache_sets);
     return true;
 }
 
@@ -158,9 +258,39 @@ void state_pool::release() {
         mqa_caches[static_cast<size_t>(c)].clear();
         mtp_cache[static_cast<size_t>(c)].reset();
     }
+    for (void * p : host_kv_trunk) {
+        kernels::host_kv_free_pinned(p);
+    }
+    host_kv_trunk.clear();
+    kernels::host_kv_free_pinned(host_kv_mtp);
+    host_kv_mtp       = nullptr;
+    kv_host           = false;
+    kv_cache_num_sets = 0;
     block_to_gdp.clear();
     block_to_mqa.clear();
     checkpoints.clear();
+}
+
+bool state_pool::read_kv_cache_stats(kernels::kv_cache_stats & out, std::string & err) const {
+    out = kernels::kv_cache_stats{};
+    if (!kv_host) return true;
+    for (const auto & mc : mqa_caches[0]) {
+        kernels::kv_cache_stats s{};
+        if (!mc->read_stats(s, err)) return false;
+        out.lookups   += s.lookups;
+        out.hits      += s.hits;
+        out.misses    += s.misses;
+        out.overflows += s.overflows;
+    }
+    if (mtp_cache[0]) {
+        kernels::kv_cache_stats s{};
+        if (!mtp_cache[0]->read_stats(s, err)) return false;
+        out.lookups   += s.lookups;
+        out.hits      += s.hits;
+        out.misses    += s.misses;
+        out.overflows += s.overflows;
+    }
+    return true;
 }
 
 bool state_pool::reset_slot_gpu(int32_t slot, void * s0, void * s1, std::string & err) {
@@ -172,6 +302,14 @@ bool state_pool::reset_slot_gpu(int32_t slot, void * s0, void * s1, std::string 
     for (int32_t c = 0; c < 2; ++c) {
         for (auto & gp : gdp_pools[static_cast<size_t>(c)]) {
             if (!gp->reset_seq(slot, ss[c], err)) return false;
+        }
+        if (kv_host) {
+            for (auto & mc : mqa_caches[static_cast<size_t>(c)]) {
+                if (!mc->reset_slot_cache(slot, ss[c], err)) return false;
+            }
+            if (mtp_cache[static_cast<size_t>(c)]) {
+                if (!mtp_cache[static_cast<size_t>(c)]->reset_slot_cache(slot, ss[c], err)) return false;
+            }
         }
     }
     if (static_cast<size_t>(slot) < checkpoints.size()) {
@@ -346,6 +484,15 @@ bool state_pool::restore_checkpoint_gpu(int32_t slot, int32_t exact_pos, void * 
             if (!gpu_h2d_async(devs[c], d_mtp_hs[c], cp.mtp_h_last.data(),
                                static_cast<size_t>(dim) * sizeof(float), ss[c], err)) {
                 return false;
+            }
+        }
+        if (kv_host) {
+            // R4a: Invalidate hot-row cache tags for (slot, pos >= exact_pos) while keeping [0..exact_pos) warm!
+            for (auto & mc : mqa_caches[static_cast<size_t>(c)]) {
+                if (!mc->invalidate_slot_from(slot, exact_pos, ss[c], err)) return false;
+            }
+            if (mtp_cache[static_cast<size_t>(c)]) {
+                if (!mtp_cache[static_cast<size_t>(c)]->invalidate_slot_from(slot, exact_pos, ss[c], err)) return false;
             }
         }
     }

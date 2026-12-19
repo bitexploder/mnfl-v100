@@ -84,19 +84,92 @@ bool stage_runner::init(const checkpoint_manifest & m, const stage_config & cfg,
     const size_t mqa_arena_b    = kernels::sparse_mqa_workspace::arena_total_bytes(cfg.max_chunk, cfg.ctx_slot, tail_off);
     const size_t arena_bytes    = std::max({tail_off, gdp_arena_b, mqa_arena_b});
 
+    int32_t kv_cache_sets = 0;
     {
+        if (cfg.kv_host) {
+            if (cfg.role != stage_role::standalone) {
+                err = "--mnfl-kv-host is only supported in standalone TP2 mode (cannot combine with --fnfl-split-layer)";
+                release();
+                return false;
+            }
+            if (!cfg.fp8_kv) {
+                err = "--mnfl-kv-host requires fp8_ds_mla KV format";
+                release();
+                return false;
+            }
+            if (cfg.kv_cache_mb >= 0 && cfg.kv_cache_mb < 16) {
+                err = "--mnfl-kv-cache-mb must be >= 16 MiB (or -1 for auto-size)";
+                release();
+                return false;
+            }
+        }
         const auto wb = (cfg.role == stage_role::standalone)
                                          ? compute_standalone_vram_budget(cfg.q6k_head, cfg.fp16_gdp)
                                          : compute_stage_vram_budget(cfg.role == stage_role::back, cfg.pp_split,
                                                                      cfg.q6k_head, cfg.fp16_gdp);
-        const pool_vram_estimate pb = estimate_pool_vram(cfg.role, cfg.pp_split, cfg.n_slots, cfg.ctx_slot, cfg.fp8_kv);
         const uint64_t p2p_est      = 2ULL * 2ULL * static_cast<uint64_t>(mc) * dim * sizeof(float); // 2 ch x 2 ping-pong
         const uint64_t moe_est      = static_cast<uint64_t>(mc) * moe_top_k * moe_local_inter * 2ULL + (40ULL << 20);
         const uint64_t act_est      = static_cast<uint64_t>(mc) * (wide_dim + 4ULL * dim) * sizeof(float) + bnd_bytes;
-        const uint64_t scratch_est  = static_cast<uint64_t>(arena_bytes) + p2p_est + moe_est + act_est;
+        const uint64_t hkv_ws_est   = cfg.kv_host ? kernels::sparse_mqa_workspace::host_kv_scratch_bytes(cfg.max_chunk) : 0ULL;
+        const uint64_t scratch_est  = static_cast<uint64_t>(arena_bytes) + p2p_est + moe_est + act_est + hkv_ws_est;
         const uint64_t reserve_b    = 256ULL << 20; // CUDA driver/graph reserve
-        const uint64_t need_bytes   = wb.total_bytes() + pb.total_bytes_per_card() + scratch_est + reserve_b;
         auto mib = [](uint64_t b) -> double { return static_cast<double>(b) / (1024.0 * 1024.0); };
+
+        uint64_t min_free  = UINT64_MAX;
+        uint64_t tot_bytes = 0;
+        for (int32_t c = 0; c < 2; ++c) {
+            gpu_mem_stats ms{};
+            if (!gpu_mem_info(devs[c], ms, err)) {
+                release();
+                return false;
+            }
+            min_free  = std::min(min_free, ms.free_bytes);
+            tot_bytes = ms.total_bytes;
+        }
+
+        if (cfg.kv_host) {
+            // Count local * layers (8 trunk + 1 MTP = 9 on standalone) and size VRAM hot-row cache.
+            int32_t n_kv_layers = 1; // MTP
+            for (int32_t i = 0; i < n_blocks; ++i) {
+                if (nano_layout.blocks[static_cast<size_t>(i)].mixer != mixer_kind::gdp) ++n_kv_layers;
+            }
+            const pool_vram_estimate pb0 =
+                estimate_pool_vram(cfg.role, cfg.pp_split, cfg.n_slots, cfg.ctx_slot, cfg.fp8_kv, true, 0);
+            const uint64_t base_bytes = wb.total_bytes() + pb0.idx_bytes_per_card + pb0.gdp_bytes_per_card + scratch_est;
+            constexpr uint64_t kBytesPerSet =
+                static_cast<uint64_t>(kernels::kv_cache_ways) *
+                (static_cast<uint64_t>(fp8_kv_row_bytes) + sizeof(uint64_t) + sizeof(uint32_t));
+            uint64_t target_cache_b = 0;
+            if (cfg.kv_cache_mb < 0) {
+                // Auto-size: min_free already excludes ~280 MiB primary CUDA context; reserving 1,220 MiB
+                // leaves >= 1,024 MiB/card net free post-graph (~140 MiB captured graphs + >= 1,080 MiB free).
+                constexpr uint64_t kPostGraphReserve = 1220ULL << 20;
+                if (min_free <= base_bytes + kPostGraphReserve ||
+                    (min_free - base_bytes - kPostGraphReserve) < (64ULL << 20)) {
+                    char buf[512];
+                    std::snprintf(
+                        buf, sizeof(buf),
+                        "VRAM budget exceeded (--mnfl-kv-host auto, n_slots=%d, ctx=%d): "
+                        "base %.0f MiB (weights %.0f + Idx %.0f + GDP %.0f + scratch %.0f) + 1220 MiB post-graph reserve "
+                        "leaves < 64 MiB hot-KV cache (free %.0f / %.0f MiB); pass explicit --mnfl-kv-cache-mb >= 16 if testing",
+                        cfg.n_slots, cfg.ctx_slot, mib(base_bytes), mib(wb.total_bytes()),
+                        mib(pb0.idx_bytes_per_card), mib(pb0.gdp_bytes_per_card), mib(scratch_est),
+                        mib(min_free), mib(tot_bytes));
+                    err = buf;
+                    release();
+                    return false;
+                }
+                target_cache_b = min_free - base_bytes - kPostGraphReserve;
+            } else {
+                target_cache_b = static_cast<uint64_t>(cfg.kv_cache_mb) << 20;
+            }
+            const uint64_t per_layer_b = target_cache_b / static_cast<uint64_t>(n_kv_layers);
+            kv_cache_sets = std::max<int32_t>(64, static_cast<int32_t>(per_layer_b / kBytesPerSet));
+        }
+
+        const pool_vram_estimate pb =
+            estimate_pool_vram(cfg.role, cfg.pp_split, cfg.n_slots, cfg.ctx_slot, cfg.fp8_kv, cfg.kv_host, kv_cache_sets);
+        const uint64_t need_bytes = wb.total_bytes() + pb.total_bytes_per_card() + scratch_est + reserve_b;
         for (int32_t c = 0; c < 2; ++c) {
             gpu_mem_stats ms{};
             if (!gpu_mem_info(devs[c], ms, err)) {
@@ -107,10 +180,10 @@ bool stage_runner::init(const checkpoint_manifest & m, const stage_config & cfg,
                 char buf[512];
                 std::snprintf(
                     buf, sizeof(buf),
-                    "MNFL VRAM budget exceeded on GPU %d (n_slots=%d, ctx_per_slot=%d, fp8_kv=%d): "
+                    "MNFL VRAM budget exceeded on GPU %d (n_slots=%d, ctx_per_slot=%d, fp8_kv=%d, kv_host=%d): "
                     "need %.0f MiB (weights %.0f + pool %.0f [KV %.0f, Idx %.0f, GDP %.0f] + arena/scratch %.0f + reserve 256) "
                     "> free %.0f MiB / %.0f MiB total",
-                    devs[c], cfg.n_slots, cfg.ctx_slot, cfg.fp8_kv ? 1 : 0,
+                    devs[c], cfg.n_slots, cfg.ctx_slot, cfg.fp8_kv ? 1 : 0, cfg.kv_host ? 1 : 0,
                     mib(need_bytes), mib(wb.total_bytes()), mib(pb.total_bytes_per_card()),
                     mib(pb.kv_bytes_per_card), mib(pb.idx_bytes_per_card), mib(pb.gdp_bytes_per_card),
                     mib(scratch_est), mib(ms.free_bytes), mib(ms.total_bytes));
@@ -119,12 +192,24 @@ bool stage_runner::init(const checkpoint_manifest & m, const stage_config & cfg,
                 return false;
             }
         }
-        std::fprintf(stderr,
-                     "mnfl vram plan (n_slots=%d ctx=%d): weights=%.0f MiB pool=%.0f MiB "
-                     "(KV=%.0f Idx=%.0f GDP=%.0f) shared_arena=%.0f MiB est_total=%.0f MiB/card\n",
-                     cfg.n_slots, cfg.ctx_slot, mib(wb.total_bytes()), mib(pb.total_bytes_per_card()),
-                     mib(pb.kv_bytes_per_card), mib(pb.idx_bytes_per_card), mib(pb.gdp_bytes_per_card),
-                     mib(arena_bytes), mib(need_bytes - reserve_b));
+        if (cfg.kv_host) {
+            std::fprintf(stderr,
+                         "mnfl vram plan (n_slots=%d ctx=%d kv_host=1): weights=%.0f MiB pool=%.0f MiB "
+                         "(HotKV=%.0f [%d sets/layer, %d rows/layer] Idx=%.0f GDP=%.0f) host_kv=%.2f GiB "
+                         "shared_arena=%.0f MiB est_total=%.0f MiB/card\n",
+                         cfg.n_slots, cfg.ctx_slot, mib(wb.total_bytes()), mib(pb.total_bytes_per_card()),
+                         mib(pb.kv_bytes_per_card), kv_cache_sets, kv_cache_sets * kernels::kv_cache_ways,
+                         mib(pb.idx_bytes_per_card), mib(pb.gdp_bytes_per_card),
+                         static_cast<double>(pb.host_kv_bytes) / (1024.0 * 1024.0 * 1024.0),
+                         mib(arena_bytes), mib(need_bytes - reserve_b));
+        } else {
+            std::fprintf(stderr,
+                         "mnfl vram plan (n_slots=%d ctx=%d): weights=%.0f MiB pool=%.0f MiB "
+                         "(KV=%.0f Idx=%.0f GDP=%.0f) shared_arena=%.0f MiB est_total=%.0f MiB/card\n",
+                         cfg.n_slots, cfg.ctx_slot, mib(wb.total_bytes()), mib(pb.total_bytes_per_card()),
+                         mib(pb.kv_bytes_per_card), mib(pb.idx_bytes_per_card), mib(pb.gdp_bytes_per_card),
+                         mib(arena_bytes), mib(need_bytes - reserve_b));
+        }
     }
 
     // 1. Load TP2 stage weights onto (dev0, dev1).
@@ -141,7 +226,8 @@ bool stage_runner::init(const checkpoint_manifest & m, const stage_config & cfg,
     }
 
     // 2. Allocate KV/Indexer + 4-slot GDP state pool.
-    if (!pool_.init(cfg.role, cfg.pp_split, cfg.dev0, cfg.dev1, cfg.n_slots, cfg.ctx_slot, cfg.fp8_kv, err)) {
+    if (!pool_.init(cfg.role, cfg.pp_split, cfg.dev0, cfg.dev1, cfg.n_slots, cfg.ctx_slot, cfg.fp8_kv, err,
+                    cfg.kv_host, kv_cache_sets)) {
         release();
         return false;
     }
@@ -200,7 +286,8 @@ bool stage_runner::init(const checkpoint_manifest & m, const stage_config & cfg,
         cs.d_x16_scratch   = reinterpret_cast<uint16_t *>(cs.d_prefill_arena + scratch_off + w16_bytes);
         cs.d_shared_out    = cs.d_mixer_out;
         if (!cs.gdp_ws.init_aliased(cs.dev, cfg.max_chunk, cs.d_prefill_arena, arena_bytes, scratch_off, err) ||
-            !cs.mqa_ws.init_aliased(cs.dev, cfg.max_chunk, cfg.ctx_slot, cs.d_prefill_arena, arena_bytes, tail_off, err) ||
+            !cs.mqa_ws.init_aliased(cs.dev, cfg.max_chunk, cfg.ctx_slot, cs.d_prefill_arena, arena_bytes, tail_off, err,
+                                    cfg.kv_host) ||
             !cs.moe_ws.init(cs.dev, cfg.max_chunk, err, reinterpret_cast<float *>(cs.d_prefill_arena))) {
             release();
             return false;

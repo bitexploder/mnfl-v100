@@ -64,11 +64,13 @@ struct pool_vram_estimate {
     uint64_t kv_bytes_per_card  = 0;
     uint64_t idx_bytes_per_card = 0;
     uint64_t gdp_bytes_per_card = 0;
+    uint64_t host_kv_bytes      = 0; // single-copy pinned host RAM across all * layers (0 when resident)
     uint64_t total_bytes_per_card() const { return kv_bytes_per_card + idx_bytes_per_card + gdp_bytes_per_card; }
 };
 
 pool_vram_estimate estimate_pool_vram(bool is_back, int32_t pp_split, int32_t n_slots, int32_t ctx_per_slot, bool fp8_kv);
-pool_vram_estimate estimate_pool_vram(stage_role role, int32_t pp_split, int32_t n_slots, int32_t ctx_per_slot, bool fp8_kv);
+pool_vram_estimate estimate_pool_vram(stage_role role, int32_t pp_split, int32_t n_slots, int32_t ctx_per_slot, bool fp8_kv,
+                                      bool kv_host = false, int32_t kv_cache_num_sets = 0);
 
 // Pure host slot prefix/truncate state book (unit-testable without GPUs).
 struct slot_book {
@@ -93,14 +95,20 @@ struct state_pool {
     int32_t    pp_split     = default_pp_split;
     int32_t    block_begin  = 0;
     int32_t    block_end    = 0;
-    int32_t    n_slots      = 1;
-    int32_t    ctx_per_slot = 8192;
-    bool       fp8_kv       = true;
-    int32_t    devs[2]      = {0, 1};
+    int32_t    n_slots           = 1;
+    int32_t    ctx_per_slot      = 8192;
+    bool       fp8_kv            = true;
+    bool       kv_host           = false;
+    int32_t    kv_cache_num_sets = 0;
+    int32_t    devs[2]           = {0, 1};
 
     // Map local block index (b - block_begin) -> dense index in gdp_pools or mqa_caches (-1 if unused).
     std::vector<int32_t> block_to_gdp;
     std::vector<int32_t> block_to_mqa;
+
+    // Single-copy pinned host KV backing buffers owned by state_pool (1 per * layer).
+    std::vector<void *> host_kv_trunk;
+    void *              host_kv_mtp = nullptr;
 
     // Per-card pools (unique_ptr because pools are non-copyable/non-movable).
     std::array<std::vector<std::unique_ptr<kernels::gdp_state_pool>>, 2>   gdp_pools;
@@ -123,8 +131,12 @@ struct state_pool {
     state_pool & operator=(const state_pool &) = delete;
 
     bool init(stage_role stage, int32_t split, int32_t dev0, int32_t dev1,
-              int32_t num_slots, int32_t ctx, bool use_fp8_kv, std::string & err);
+              int32_t num_slots, int32_t ctx, bool use_fp8_kv, std::string & err,
+              bool use_kv_host = false, int32_t kv_cache_sets = 0);
     void release();
+
+    // Aggregate host-KV hot-row cache stats across all * layers on card 0.
+    bool read_kv_cache_stats(kernels::kv_cache_stats & out, std::string & err) const;
 
     // Reset all GPU GDP states for a sequence slot (zeroes all 4 verify ring slots + resets host book + checkpoints).
     bool reset_slot_gpu(int32_t slot, void * s0, void * s1, std::string & err);

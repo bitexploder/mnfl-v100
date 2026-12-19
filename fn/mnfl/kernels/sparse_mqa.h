@@ -13,23 +13,84 @@
 
 namespace fn::mnfl::kernels {
 
-// Per-card KV + Indexer cache for one Sparse MQA layer (trunk: fp8_kv=true 528B; MTP: fp8_kv=false 1024B).
+// Pure C++17 host/device-identical 8-way set-associative hot-row KV cache hashing & tag packing.
+// Tag layout (uint64_t): [63]=valid | [62:59]=seq(4b) | [58:24]=epoch(35b) | [23:0]=pos(24b, up to 16M tokens).
+inline constexpr int32_t kv_cache_ways = 8;
+
+inline uint32_t kv_cache_set_hash_host(int32_t seq, int32_t pos, int32_t num_sets) {
+    uint32_t x = static_cast<uint32_t>(pos) ^ (static_cast<uint32_t>(seq) * 0x9E3779B1u);
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x % static_cast<uint32_t>(num_sets);
+}
+
+inline uint64_t kv_cache_make_tag_host(int32_t seq, uint32_t epoch, int32_t pos) {
+    return (1ULL << 63) |
+           (static_cast<uint64_t>(seq & 0xF) << 59) |
+           (static_cast<uint64_t>(epoch) << 24) |
+           static_cast<uint64_t>(pos & 0xFFFFFF);
+}
+
+struct kv_cache_stats {
+    uint64_t lookups   = 0;
+    uint64_t hits      = 0;
+    uint64_t misses    = 0;
+    uint64_t overflows = 0;
+};
+
+// Shared pinned host KV allocation helpers (1 single copy in host RAM via cudaHostAllocPortable|Mapped).
+bool host_kv_alloc_pinned(size_t bytes, void ** out_host_ptr, std::string & err);
+void host_kv_free_pinned(void * host_ptr);
+bool host_kv_device_ptr(int32_t dev, void * host_ptr, uint8_t ** out_dev_ptr, std::string & err);
+
+// Per-card KV + Indexer cache for one Sparse MQA layer.
+// When kv_host == false (default): kv_buf holds resident [max_seqs, max_seq_len, kv_row_bytes] in VRAM.
+// When kv_host == true: kv_buf holds the 8-way set-associative VRAM hot-row cache [cache_rows, 528]
+// backed by shared mapped pinned host memory (host_kv_host / host_kv_dev); idx_buf stays 100% in VRAM.
 struct sparse_mqa_cache {
-    int32_t   dev         = -1;
-    int32_t   max_seqs    = 0;
-    int32_t   max_seq_len = 0;
-    bool      fp8_kv      = true;
-    int32_t   kv_row_bytes = fp8_kv_row_bytes; // 528 (fp8_ds_mla) or 1024 (fp16)
-    uint8_t * kv_buf      = nullptr;           // [max_seqs, max_seq_len, kv_row_bytes]
-    uint8_t * idx_buf     = nullptr;           // [max_seqs, max_seq_len, 132]
+    int32_t    dev            = -1;
+    int32_t    max_seqs       = 0;
+    int32_t    max_seq_len    = 0;
+    bool       fp8_kv         = true;
+    bool       kv_host        = false;
+    bool       is_host_writer = false;             // ONLY card 0 writes to shared host_kv
+    int32_t    kv_row_bytes   = fp8_kv_row_bytes;  // 528 (fp8_ds_mla) or 1024 (fp16)
+    uint8_t *  kv_buf         = nullptr;           // resident KV or VRAM hot-row cache [cache_rows, 528]
+    uint8_t *  idx_buf        = nullptr;           // [max_seqs, max_seq_len, 132] (always VRAM)
+
+    // host-KV backing store (non-owning; freed by state_pool) & GPU-resident 8-way cache metadata:
+    uint8_t *  host_kv_host   = nullptr;           // pinned host ptr for contiguous D2H/H2D on prefill
+    uint8_t *  host_kv_dev    = nullptr;           // device UVA ptr for zero-sync GPU miss gather & T<=8 write
+    int32_t    cache_num_sets = 0;                 // arbitrary >= 64 (hash % num_sets)
+    int32_t    cache_rows     = 0;                 // cache_num_sets * 8
+    uint64_t * cache_tags     = nullptr;           // [cache_rows]
+    uint32_t * cache_pin_gen  = nullptr;           // [cache_rows]
+    uint32_t * cache_meta     = nullptr;           // [16]: [0]=gen, [1..8]=d_slot_epoch[0..7]
+    uint64_t * cache_stats    = nullptr;           // [4]: lookups, hits, misses, overflows
 
     sparse_mqa_cache() = default;
     ~sparse_mqa_cache() { release(); }
     sparse_mqa_cache(const sparse_mqa_cache &) = delete;
     sparse_mqa_cache & operator=(const sparse_mqa_cache &) = delete;
 
+    static size_t hot_cache_vram_bytes(int32_t num_sets) {
+        const size_t rows = static_cast<size_t>(num_sets) * static_cast<size_t>(kv_cache_ways);
+        return rows * (static_cast<size_t>(fp8_kv_row_bytes) + sizeof(uint64_t) + sizeof(uint32_t)) + 1024ULL;
+    }
+
     bool init(int32_t device, int32_t n_seqs, int32_t max_len, bool use_fp8_kv, std::string & err);
+    bool init_host_kv(int32_t device, int32_t n_seqs, int32_t max_len, int32_t num_sets,
+                      void * shared_host_kv, bool writer, std::string & err);
     void release();
+
+    // Coherence: O(1) slot epoch bump on reset_slot; tag scan invalidation for pos >= min_pos on checkpoint restore.
+    bool reset_slot_cache(int32_t slot, void * stream, std::string & err);
+    bool invalidate_slot_from(int32_t slot, int32_t min_pos, void * stream, std::string & err);
+    bool read_stats(kv_cache_stats & out, std::string & err) const;
+    bool reset_stats(std::string & err);
 
     uint8_t * kv_seq(int32_t seq) const {
         return kv_buf + static_cast<int64_t>(seq) * max_seq_len * kv_row_bytes;
@@ -47,7 +108,9 @@ struct sparse_mqa_workspace {
     static constexpr int32_t topk_max_cands   = 32768;           // threshold-bucket candidate cap per token
     static constexpr int32_t topk_par_ctas    = 64;              // Stage 1 / Stage 3 CTAs per token
     static constexpr int32_t union_max_users  = 4;               // max users with W >= 2 (U=1..2 W=4, U=3..4 W=2)
-    static constexpr int32_t union_max_keys   = 4 * index_topk;  // 8,192 worst-case disjoint keys/user (!)
+    static constexpr int32_t union_max_keys   = 4 * index_topk;
+    static constexpr int32_t kv_overflow_cap  = score_strip * index_topk;
+    static constexpr int32_t kv_dedup_cap     = 131072;  // 8,192 worst-case disjoint keys/user (!)
 
     int32_t   dev         = -1;
     int32_t   max_tokens  = 0;
@@ -88,6 +151,19 @@ struct sparse_mqa_workspace {
     uint8_t *  union_mask      = nullptr; // [4, 8192] W-bit query membership mask per unique KV row (32 KiB)
     int32_t *  union_cnt       = nullptr; // [4] number of unique KV rows per user (16 B)
 
+    // Host-KV shared per-card overflow + wait-free dedup/remap/miss scratch (allocated ONLY if host_kv)
+    bool       has_host_kv_scratch = false;
+    uint8_t *  kv_overflow_buf     = nullptr; // [65536, 528] = 33.0 MiB shared across all 9 * layers
+    uint8_t *  kv_prefill_stage    = nullptr; // [max_tokens, 528] = 1.03 MiB local prefill KV write stage
+    int32_t *  kv_remap_idx        = nullptr; // [65536] remapped physical row IDs (256 KiB)
+    uint64_t * kv_dedup_key        = nullptr; // [131072] wait-free generation-tagged dedup keys (1.0 MiB)
+    int32_t *  kv_dedup_uid        = nullptr; // [131072] unique ID per dedup slot (512 KiB)
+    uint32_t * kv_uniq_seq_pos     = nullptr; // [65536] packed (seq << 24) | pos (256 KiB)
+    int32_t *  kv_uniq_phys        = nullptr; // [65536] resolved physical row ID (256 KiB)
+    uint32_t * kv_miss_seq_pos     = nullptr; // [65536] compacted miss (seq << 24) | pos (256 KiB)
+    int32_t *  kv_miss_phys        = nullptr; // [65536] target physical row ID for UVA gather (256 KiB)
+    uint32_t * kv_step_ctrl        = nullptr; // [8]: [0]=uniq, [1]=miss, [2]=ovf, [3]=gen, [4]=dedup_gen
+
     sparse_mqa_workspace() = default;
     ~sparse_mqa_workspace() { release(); }
     sparse_mqa_workspace(const sparse_mqa_workspace &) = delete;
@@ -95,9 +171,12 @@ struct sparse_mqa_workspace {
 
     static size_t arena_head_bytes(int32_t max_toks);
     static size_t arena_total_bytes(int32_t max_toks, int32_t max_len, size_t tail_off);
-    bool init(int32_t device, int32_t max_toks, int32_t max_len, std::string & err);
+    static size_t host_kv_scratch_bytes(int32_t max_toks);
+    bool init(int32_t device, int32_t max_toks, int32_t max_len, std::string & err,
+              bool enable_host_kv_scratch = false);
     bool init_aliased(int32_t device, int32_t max_toks, int32_t max_len,
-                      uint8_t * arena, size_t arena_cap, size_t tail_off, std::string & err);
+                      uint8_t * arena, size_t arena_cap, size_t tail_off, std::string & err,
+                      bool enable_host_kv_scratch = false);
     void release();
 };
 
@@ -178,5 +257,9 @@ bool sparse_mqa_block_union_test_launch(int32_t dev, const sparse_mqa_cache & ca
                                         int32_t T, int32_t U, int32_t seq,
                                         bool use_union, float * d_attn_ctx,
                                         void * stream, std::string & err);
+
+// Standalone GPU parity & eviction-stress helper: runs host-KV write/lookup/gather/attention directly
+// for synthetic or high-offset (up to 524,288) sequences and compares bitwise against resident VRAM cache.
+bool sparse_mqa_host_kv_parity_suite(int32_t dev0, int32_t dev1, std::string & err);
 
 } // namespace fn::mnfl::kernels

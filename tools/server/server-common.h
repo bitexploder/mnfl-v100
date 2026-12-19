@@ -470,6 +470,11 @@ struct server_metrics {
     uint64_t dsfl_checkpoint_saves          = 0;
     uint64_t dsfl_checkpoint_hits           = 0;
     uint64_t dsfl_checkpoint_restored_tokens = 0;
+    // host-KV hot-row VRAM cache counters
+    uint64_t mnfl_kv_cache_lookups          = 0;
+    uint64_t mnfl_kv_cache_hits             = 0;
+    uint64_t mnfl_kv_cache_misses           = 0;
+    uint64_t mnfl_kv_cache_overflows        = 0;
 
     void init() {
         t_start = ggml_time_us();

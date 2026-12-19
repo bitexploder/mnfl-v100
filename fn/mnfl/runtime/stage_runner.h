@@ -58,10 +58,12 @@ struct stage_config {
     int32_t    n_slots    = 1;
     int32_t    ctx_slot   = 8192;
     int32_t    max_chunk  = 2048;
-    bool       q6k_head   = false;
-    bool       fp16_gdp   = false;
-    bool       fp8_kv     = true;
-    bool       use_graphs = true;
+    bool       q6k_head    = false;
+    bool       fp16_gdp    = false;
+    bool       fp8_kv      = true;
+    bool       kv_host     = false; // (--mnfl-kv-host): pinned host FP8 KV + VRAM hot-row cache (standalone TP2)
+    int32_t    kv_cache_mb = -1;    // (--mnfl-kv-cache-mb): -1 = auto-size leaving >= 1024 MiB/card post-graph
+    bool       use_graphs  = true;
 };
 
 struct back_step_out {
@@ -200,6 +202,9 @@ class stage_runner {
     const box_weights &  weights() const { return weights_; }
     const state_pool &   pool() const { return pool_; }
     state_pool &         pool_mut() { return pool_; }
+    bool                 read_kv_cache_stats(kernels::kv_cache_stats & out, std::string & err) const {
+        return pool_.read_kv_cache_stats(out, err);
+    }
     int32_t              graph_capture_count() const { return total_graph_captures_; }
 
   private:

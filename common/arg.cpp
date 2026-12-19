@@ -4233,11 +4233,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--fnfl-kv-host"},
-        "FNFL (with --fnfl-single-card and the sparse draft): the KV history in pinned host memory, a 32K-cell "
-        "window and the selected older blocks on the device (the 16 GB configuration)",
+        {"--mnfl-kv-host", "--fnfl-kv-host"},
+        "keep FP8 sparse KV history in single-copy pinned host RAM with a GPU-resident 8-way "
+        "VRAM hot-row cache (standalone 2x V100 TP2: enables 4 x 512K per box)",
         [](common_params & params) {
             params.fnfl.kv_host = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--mnfl-kv-cache-mb", "--fnfl-kv-cache-mb"}, "MB",
+        "per-card VRAM hot-row KV cache size in MiB when --mnfl-kv-host is enabled "
+        "(-1: auto-size leaving >= 1,024 MiB/card post-graph headroom; explicit >= 16 MiB for testing)",
+        [](common_params & params, int value) {
+            if (value != -1 && value < 16) {
+                throw std::invalid_argument("--mnfl-kv-cache-mb must be -1 (auto) or >= 16");
+            }
+            params.fnfl.kv_cache_mb = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(

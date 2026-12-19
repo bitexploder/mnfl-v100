@@ -51,7 +51,8 @@ struct fnfl_config {
     int32_t expert_pool_mib = -1; // (--fnfl-expert-pool-mib): the cache's GPU pool; -1: free less the reserve
     int32_t expert_cpu = -1;      // (--fnfl-expert-cpu): the CPU expert workers; -1: physical cores less one
     bool cached_tp = false;       // (--fnfl-cached-tp): the two cards with the routed experts from the cache
-    bool kv_host = false;         // (--fnfl-kv-host, one device): the host-backed KV tier (fn/model/kv_tier.h)
+    bool kv_host = false;
+    int32_t kv_cache_mb = -1;         // (--fnfl-kv-host, one device): the host-backed KV tier (fn/model/kv_tier.h)
     int32_t device_cap_mib = -1;  // (--fnfl-device-cap-mib): a ceiling on the device's whole use; -1 none
     // (--fnfl-expert-profile PATH, --fnfl-expert-profile-save PATH, --fnfl-expert-swap-overlap 0|1; expire at
     // ): the cache's boot ranking (a STRP file; empty: expert order), where it saves the learned
@@ -434,6 +435,11 @@ struct fnfl_dsfl_metrics {
     int64_t checkpoint_saves = 0;
     int64_t checkpoint_hits = 0;
     int64_t checkpoint_restored_tokens = 0;
+    // host-KV hot-row VRAM cache counters (summed across all * layers on card 0)
+    int64_t kv_cache_lookups   = 0;
+    int64_t kv_cache_hits      = 0;
+    int64_t kv_cache_misses    = 0;
+    int64_t kv_cache_overflows = 0;
 };
 bool fnfl_metrics(const fnfl_engine * engine, fnfl_dsfl_metrics & out);
 

@@ -1526,6 +1526,19 @@ int main(int argc, char ** argv) {
     // 8. Part 4 + : BlockUnion multi-query FP8 Sparse MQA decode parity & ms/layer timing.
     if (!test_block_union_mqa(dev0)) return 1;
 
+    // 9. Host-RAM FP8 Sparse KV + 8-way VRAM hot-row cache bitwise parity,
+    //    tiny-cache eviction+overflow stress, 7680 rewind + O(1) epoch reset, sparse prefill stage,
+    //    and 4x512K high-offset (pos=524,280) dual-GPU dev0->dev1 UVA coherence!
+    {
+        std::string hkv_err;
+        if (!sparse_mqa_host_kv_parity_suite(dev0, dev1, hkv_err)) {
+            std::fprintf(stderr, "FAIL host-KV parity suite: %s\n", hkv_err.c_str());
+            return 1;
+        }
+        std::printf("PASS host-KV bitwise parity: U=4 tiny-cache eviction+overflow (Split-K + BlockUnion) | "
+                    "7680 rewind + O(1) reset | T=32 sparse prefill stage | 4x512K pos=524280 dev0->dev1 UVA\n");
+    }
+
     m.advise_dontneed_all();
     std::printf("ALL MNFL KERNEL M1B TESTS PASSED\n");
     return 0;

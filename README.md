@@ -4,16 +4,32 @@
 
 ## Architecture
 
-MNFL is written in pure C++17 and eight `.cu` kernel files with zero cuBLAS, cuDNN, CUTLASS, Thrust, or CUB dependencies. All 138 compiled `sm_70` kernels build with zero register spills (`STACK:0 LOCAL:0`) under `-Werror`.
+MNFL is written in pure C++17 and eight `.cu` kernel files with zero cuBLAS, cuDNN, CUTLASS, Thrust, or CUB dependencies. All 144 compiled `sm_70` kernels build with zero register spills (`STACK:0 LOCAL:0`) under `-Werror`.
 
 - **Model specialization:** Hard-specialized to NemoChonk-Nano-95B-A7B-Preview's 72-sublayer (40-block) hybrid trunk. It runs 32 Gated Delta Product linear-attention blocks (24 heads, Householder-3) and 8 Sparse `TopK=2048` Multi-Query Attention (MQA) blocks (16 query heads, 1 KV head, 4-head FP8 Indexer). The feed-forward path pairs 28 Latent Shortcut MoE layers (512 MXFP4 routed experts, top-10, plus 1 MXFP8 shared expert) with 4 dense MXFP8 layers, a 3-stream wide residual, and the built-in 1-layer depth-3 MTP head.
 - **Decode & CUDA Graphs:** Load-time per-row scale rebasing folds MXFP4, MXFP8, and Q8_0 scales into FP16 before Volta `mma.sync.m8n8k4`, keeping hot decode kernels at or below 64 registers (8 CTAs/SM) with side-stream MoE overlap. Zero-recapture device-driven CUDA Graphs cover concurrency `U = 1..8` (`MTP-3` at `U = 1`, `Joint-2 MTP-3` at `U = 2`, `Joint-3/4 MTP-1` at `U = 3..4`, and graphed target batching at `U = 5..8`).
 - **Prefill & mixed read/write pacing:** Prefill uses a 6-rung Volta `m8n8k4` tensor-core GEMM ladder (`8×128` through `128×256` with in-loader MXFP8/Q8_0 unpacking), a 5-tier grouped MXFP4 MoE ladder (`BM = 8..128`), and a 32-query tensor-core FP8 indexer with zero intermediate FP16 weight unpacks. Beside active writers, decoupled Front/Back sub-chunk pacing (`--fnfl-writer-pause-ms`, default `100` ms) keeps writer pauses bounded. Host-RAM checkpoints pin `4,096` and `7,680` token anchors alongside turn-end saves.
-- **Tokenizer & API:** Native Tekken v15 (`262,144`-vocab) tokenizer and Mistral v15 chat/tool protocol supporting reasoning effort (`low`, `high`, `max`, `none`), tool calls, and Anthropic `/v1/messages` compatibility for Claude Code.
+- **Host-RAM FP8 KV pool (`--mnfl-kv-host`, standalone `TP2`):** Keeps the 8 trunk + 1 MTP `fp8_ds_mla` (`528 B/row`) sparse KV layers in a single-copy pinned host-RAM buffer (`9.28 GiB` at `4 × 512K`) shared by both GPUs while keeping the compact `132 B/row` FP8 indexer keys in VRAM (`2,376 MiB/card`). A GPU-resident 8-way set-associative LRU hot-row cache (`948 MiB/card`, `204,472` rows/layer, auto-sized leaving `>= 1,024 MiB/card` free) fetches misses with wait-free `uint4` UVA gathers inside the single 40-block CUDA Graph (zero graph splits, zero CPU syncs). Same-step collision spills route through a shared `33 MiB/card` overflow buffer so eviction stays bitwise-exact.
+- **Tokenizer & API:** Native Tekken v15 (`262,144`-vocab) tokenizer and Mistral v15 chat/tool protocol supporting reasoning effort (`low`, `high`, `max`, `none`), tool calls, and Anthropic `/v1/messages` compatibility for Claude Code. Prometheus `/metrics` exports `llamacpp:mnfl_kv_cache_{lookups,hits,misses,overflows,miss_bytes}_total` and `llamacpp:mnfl_kv_cache_hit_ratio`.
+
+## Model Files Used
+
+Source repository: [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (Mistral 5 Ecosystem Open-Weight License, `59 GB` total, loaded directly with no GGUF conversion):
+
+| File | Size | Purpose |
+| :--- | ---: | :--- |
+| `consolidated-00001-of-00004.safetensors` | `19G` | Consolidated model weights (shard 1/4) |
+| `consolidated-00002-of-00004.safetensors` | `19G` | Consolidated model weights (shard 2/4) |
+| `consolidated-00003-of-00004.safetensors` | `19G` | Consolidated model weights (shard 3/4) |
+| `consolidated-00004-of-00004.safetensors` | `3.1G` | Consolidated model weights (shard 4/4) |
+| `consolidated.safetensors.index.json` | `5.0M` | Tensor-to-shard index |
+| `params.json` | `3.9K` | Model architecture and DSA/MoE metadata |
+| `tekken.json` | `32M` | Tekken v15 tokenizer (`262,144` vocab) |
+| `LICENSE.md`, `README.md` | `18K` | Model license and card |
 
 ## Limitations and Requirements
 
-- **Minimum GPU topology:** Requires at least **2× Tesla V100-32GB (`TP2`)** (`~55.5 GB` total resident weights, `~27.8 GB` per card) for up to `4 × 128K` context. Full **`4 × 1M`** or **`8 × 512K`** (`4,194,304`-token pool) context requires **4× Tesla V100-32GB (`PP2 × TP2`)** across two hosts. Single-card (`TP1`) and host-RAM MoE expert caching are not implemented in this release.
+- **Minimum GPU topology:** Requires at least **2× Tesla V100-32GB (`TP2`)** (`~55.5 GB` total resident weights, `~27.8 GB` per card). Pure VRAM fits up to `4 × 128K` context; adding `--mnfl-kv-host` unlocks **`4 × 512K`** (`2,097,152`-token pool, `9.28 GiB` host RAM, `~1.1 GiB/card` free VRAM) on a single two-card host. Full **`8 × 512K`** or **`4 × 1M`** (`4,194,304`-token pool) on one box exceeds `32 GB` for the in-VRAM FP8 indexer (`4.64 GiB/card`), so `4M` context requires **4× Tesla V100-32GB (`PP2 × TP2`)** across two hosts (or two independent `2TP` servers serving `4 × 512K` each). Single-card (`TP1`) and host-RAM MoE expert caching are not implemented in this release.
 - **Text-only:** This release supports text-only chat and tool calling. The Pixtral vision encoder is not yet merged into the release binary.
 - **Hardware & OS scope:** Targets NVIDIA Volta (`sm_70`, Tesla V100-32GB) on Linux x86_64 with NVIDIA driver 580 series and CUDA 12.x (12.8 tested; CUDA 13 dropped `sm_70`). Building requires GCC/G++ 14, CMake 3.23+, Ninja, Python 3, and UCX (`pkg-config` `ucx`). The engine loads only `mistralai/NemoChonk-Nano-95B-A7B-Preview` safetensors and is not a general-purpose multi-architecture runtime.
 - **RDMA memory locking:** Four-card `PP2 × TP2` over RoCE Verbs RDMA requires `ulimit -l unlimited` (configured via PAM/SSH) and a working UCX/RDMA fabric; UCX falls back to TCP when RDMA is unavailable.
@@ -46,9 +62,21 @@ In prefill and mixed read+write workloads (with `4,096` and `7,680` checkpoint a
 | Paced `32K` reader + `U = 7` writers | `3,348 tok/s` | `159.8 tok/s` agg (`22.8 tok/s` per user) |
 | Short `37`-token tool append + `4` writers | `22.1 ms` Front service (`0` `over_P`) | `310.7 tok/s` agg (`77.7 tok/s` per user) |
 
-### 2× Tesla V100-32GB (`TP2` Standalone, `4 × 128K` Pool)
+### 2× Tesla V100-32GB (`TP2` Standalone, `4 × 512K` with `--mnfl-kv-host`)
 
-On a single two-card host, solo decode reaches **213–236 tok/s**, and four concurrent slots reach **523 tok/s** aggregate.
+Using `--mnfl-kv-host` (`9.28 GiB` shared pinned host RAM, `948 MiB/card` 8-way LRU VRAM hot-row cache, `~1.09–1.15 GiB/card` free VRAM, uniform `fp8_ds_mla` KV + MTP cache; greedy output bitwise-exact vs pure-VRAM across `64K`, `128K`, and a `64 MiB` continuous-eviction stress test):
+
+| Hardware & Workload | Throughput | Hit Rate / Notes |
+| :--- | :--- | :--- |
+| PCIe Gen3 `x8` (independent links), `U = 4` @ `128K` | **`365.6 tok/s` agg** (`4.92 ms/slot-rnd`) | `94.50%` hit (`-1.1%` vs pure-VRAM `369.7`) |
+| PCIe Gen3 `x8`, `U = 1` solo (`64K` / `128K` / `256K`) | `217.0` / `186.1` / **`157.7 tok/s`** | `100.0%` / `99.95%` / `98.77%` hit |
+| PCIe Gen3 `x8`, `32K` cold prefill | `2,763 tok/s` | vs `3,040 tok/s` pure-VRAM |
+| PCIe Gen3 `x16` (shared PLX), `U = 4` @ `128K` | **`345.2 tok/s` agg** (`5.21 ms/slot-rnd`) | `94.53%` hit (`389.7` @ `4 × 256K`) |
+| PCIe Gen3 `x16`, `U = 1` solo (`64K` / `128K` / `256K`) | `226.3` / `183.5` / **`154.6 tok/s`** | `100.0%` / `99.98%` / `99.08%` hit |
+| PCIe Gen3 `x16`, `32K` cold prefill | `3,169 tok/s` | vs `3,634 tok/s` pure-VRAM |
+| Live 4-lane agentic coding (`x8` / `x16`) | `90.0` / `95.8 tok/s` med decode | **`97.3%` / `97.6%` hot-KV hit** |
+
+Without `--mnfl-kv-host` (`4 × 128K` purely in VRAM), solo decode reaches **213–236 tok/s**, and four concurrent short-context slots reach **523 tok/s** aggregate.
 
 ## Quick Start
 
@@ -68,17 +96,19 @@ ninja -C build-mnfl mnfl-server mnfl-drive mnfl-test
 
 The `mnfl` preset configures `gcc-14`, `g++-14`, `/usr/local/cuda-12.8/bin/nvcc`, `CMAKE_CUDA_ARCHITECTURES=70`, and `-DFNFL_WERROR=ON`. Override compiler or CUDA paths with `-D` on the `cmake` line if your toolchain differs.
 
-### 3. Serve on 2× V100-32GB (`TP2` Standalone, `4 × 128K`)
+### 3. Serve on 2× V100-32GB (`TP2` Standalone, `4 × 512K` with `--mnfl-kv-host`)
 
-Pass `--fnfl-split-addr tp2` (or set `MNFL_TP2=1`) so `mnfl-server` runs standalone without connecting to a split follower:
+Pass `--fnfl-split-addr tp2` (or set `MNFL_TP2=1`) so `mnfl-server` runs standalone without connecting to a split follower, and add `--mnfl-kv-host` for `4 × 512K` context (drop `--mnfl-kv-host` and use `-c 524288` for pure-VRAM `4 × 128K`):
 
 ```sh
 build-mnfl/bin/mnfl-server --host 127.0.0.1 --port 8190 \
   -m /path/to/models/NemoChonk-Nano-95B-A7B-Preview \
-  -np 4 -c 524288 --fnfl-split-addr tp2 \
+  -np 4 -c 2097152 --fnfl-split-addr tp2 --mnfl-kv-host \
   --jinja --metrics --slot-prompt-similarity 0.5 \
   --temp 1.0 --top-p 1.0 --min-p 0.005 --top-k 64 --reasoning-effort max
 ```
+
+Pass `--mnfl-kv-cache-mb <MB>` to override the auto-sized per-card VRAM hot-row cache (default `-1`, auto-sized leaving `>= 1,024 MiB/card` free).
 
 ### 4. Serve on 4× V100-32GB (`PP2 × TP2`, `8 × 512K` over RoCE RDMA)
 

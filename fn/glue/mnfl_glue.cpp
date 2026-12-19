@@ -1044,18 +1044,38 @@ fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta,
     const char * g_env = std::getenv("MNFL_GRAPHS");
     const bool   use_g = (g_env == nullptr || std::string(g_env) != "0");
 
+    const char * kvh_env  = std::getenv("MNFL_KV_HOST");
+    const bool   kv_host  = params.config.kv_host || (kvh_env != nullptr && std::string(kvh_env) == "1");
+    int32_t      kv_c_mb  = params.config.kv_cache_mb;
+    if (kv_c_mb < 0) {
+        const char * kvc_env = std::getenv("MNFL_KV_CACHE_MB");
+        if (kvc_env != nullptr && kvc_env[0] != '\0') {
+            kv_c_mb = std::atoi(kvc_env);
+        }
+    }
+    if (kv_host && eng->is_split) {
+        err = "--mnfl-kv-host is only supported in standalone TP2 mode (cannot combine with --fnfl-split-layer)";
+        return nullptr;
+    }
+    if (kv_host && !fp8_kv) {
+        err = "--mnfl-kv-host requires fp8_ds_mla KV format";
+        return nullptr;
+    }
+
     stage_config scfg{};
-    scfg.role       = eng->is_split ? stage_role::front : stage_role::standalone;
-    scfg.pp_split   = pp_split;
-    scfg.dev0       = 0;
-    scfg.dev1       = 1;
-    scfg.n_slots    = n_slots;
-    scfg.ctx_slot   = std::max<int32_t>(256, ctx_slot);
-    scfg.max_chunk  = eng->chunk_tokens;
-    scfg.q6k_head   = q6k_head;
-    scfg.fp16_gdp   = fp16_gdp;
-    scfg.fp8_kv     = fp8_kv;
-    scfg.use_graphs = use_g;
+    scfg.role        = eng->is_split ? stage_role::front : stage_role::standalone;
+    scfg.pp_split    = pp_split;
+    scfg.dev0        = 0;
+    scfg.dev1        = 1;
+    scfg.n_slots     = n_slots;
+    scfg.ctx_slot    = std::max<int32_t>(256, ctx_slot);
+    scfg.max_chunk   = eng->chunk_tokens;
+    scfg.q6k_head    = q6k_head;
+    scfg.fp16_gdp    = fp16_gdp;
+    scfg.fp8_kv      = fp8_kv;
+    scfg.kv_host     = kv_host;
+    scfg.kv_cache_mb = kv_c_mb;
+    scfg.use_graphs  = use_g;
 
     if (!eng->front.init(eng->manifest, scfg, err)) {
         return nullptr;
@@ -2755,6 +2775,16 @@ bool fnfl_metrics(const fnfl_engine * engine, fnfl_dsfl_metrics & out) {
     out = fnfl_dsfl_metrics{};
     if (!engine) return false;
     out = engine->metrics;
+    if (engine->front.pool().kv_host) {
+        kernels::kv_cache_stats ks{};
+        std::string ignore_err;
+        if (engine->front.read_kv_cache_stats(ks, ignore_err)) {
+            out.kv_cache_lookups   = static_cast<int64_t>(ks.lookups);
+            out.kv_cache_hits      = static_cast<int64_t>(ks.hits);
+            out.kv_cache_misses    = static_cast<int64_t>(ks.misses);
+            out.kv_cache_overflows = static_cast<int64_t>(ks.overflows);
+        }
+    }
     return true;
 }
 

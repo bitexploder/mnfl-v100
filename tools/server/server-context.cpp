@@ -606,6 +606,7 @@ private:
         lp.config.expert_cpu      = params_base.fnfl.expert_cpu;
         lp.config.cached_tp       = params_base.fnfl.cached_tp;
         lp.config.kv_host         = params_base.fnfl.kv_host;
+        lp.config.kv_cache_mb     = params_base.fnfl.kv_cache_mb;
         lp.config.device_cap_mib  = params_base.fnfl.device_cap_mib;
         lp.config.expert_profile      = params_base.fnfl.expert_profile;
         lp.config.expert_profile_save = params_base.fnfl.expert_profile_save;
@@ -1682,6 +1683,10 @@ private:
                         res->metrics.dsfl_checkpoint_saves           = (uint64_t) std::max<int64_t>(0, dm.checkpoint_saves);
                         res->metrics.dsfl_checkpoint_hits            = (uint64_t) std::max<int64_t>(0, dm.checkpoint_hits);
                         res->metrics.dsfl_checkpoint_restored_tokens = (uint64_t) std::max<int64_t>(0, dm.checkpoint_restored_tokens);
+                        res->metrics.mnfl_kv_cache_lookups           = (uint64_t) std::max<int64_t>(0, dm.kv_cache_lookups);
+                        res->metrics.mnfl_kv_cache_hits              = (uint64_t) std::max<int64_t>(0, dm.kv_cache_hits);
+                        res->metrics.mnfl_kv_cache_misses            = (uint64_t) std::max<int64_t>(0, dm.kv_cache_misses);
+                        res->metrics.mnfl_kv_cache_overflows         = (uint64_t) std::max<int64_t>(0, dm.kv_cache_overflows);
                     }
 
                     if (task.metrics_reset_bucket) {

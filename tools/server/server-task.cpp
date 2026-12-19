@@ -1887,6 +1887,38 @@ std::string server_task_result_metrics::to_metrics() {
                 ? (double) (metrics.dsfl_rounds + metrics.dsfl_accepted_tokens) / (double) metrics.dsfl_rounds
                 : 0.0
         });
+        if (metrics.mnfl_kv_cache_lookups > 0) {
+            counters.push_back({
+                "mnfl_kv_cache_lookups_total",
+                "Total unique KV row lookups against VRAM hot-row cache (card 0, all * layers)",
+                (double) metrics.mnfl_kv_cache_lookups
+            });
+            counters.push_back({
+                "mnfl_kv_cache_hits_total",
+                "Total VRAM hot-row KV cache hits",
+                (double) metrics.mnfl_kv_cache_hits
+            });
+            counters.push_back({
+                "mnfl_kv_cache_misses_total",
+                "Total host-RAM UVA KV cache misses gathered over PCIe",
+                (double) metrics.mnfl_kv_cache_misses
+            });
+            counters.push_back({
+                "mnfl_kv_cache_overflows_total",
+                "Total same-step 8-way set-collision spills into ws.kv_overflow_buf",
+                (double) metrics.mnfl_kv_cache_overflows
+            });
+            counters.push_back({
+                "mnfl_kv_cache_miss_bytes_total",
+                "Total PCIe miss bytes gathered from host-RAM KV (528 B/row, card 0)",
+                (double) metrics.mnfl_kv_cache_misses * 528.0
+            });
+            gauges.push_back({
+                "mnfl_kv_cache_hit_ratio",
+                "Cumulative VRAM hot-row KV cache hit ratio",
+                (double) metrics.mnfl_kv_cache_hits / (double) metrics.mnfl_kv_cache_lookups
+            });
+        }
     }
 
     std::stringstream prometheus;

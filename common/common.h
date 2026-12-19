@@ -461,7 +461,8 @@ struct common_params_fnfl {
     int32_t              expert_pool_mib = -1;   // the expert cache's GPU pool (-1: free less the reserve)
     int32_t              expert_cpu      = -1;   // the CPU expert workers (-1: physical cores less one)
     bool                 cached_tp       = false; // the two cards with the routed experts from the cache
-    bool                 kv_host         = false; // the host-backed KV tier (with single_card)
+    bool                 kv_host         = false;
+    int32_t              kv_cache_mb     = -1; // the host-backed KV tier (with single_card)
     int32_t              device_cap_mib  = -1;    // a ceiling on the device's whole use (-1: none)
     std::string          expert_profile;          // the expert cache's boot ranking (a STRP file)
     std::string          expert_profile_save;     // where the cache saves its learned ranking

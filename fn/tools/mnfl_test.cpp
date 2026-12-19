@@ -1804,6 +1804,155 @@ bool test_m2a_gpu(const checkpoint_manifest & m, int32_t dev0, int32_t dev1) {
     return true;
 }
 
+bool test_mnfl11_cpu() {
+    using namespace runtime;
+
+    // 1. Verify VRAM & Host-RAM budget arithmetic at 4 x 512K (standalone TP2, --mnfl-kv-host).
+    {
+        const int32_t num_sets = 20600; // ~164,800 rows/layer * 9 layers * 540 B ~= 764 MiB/card
+        const auto est = estimate_pool_vram(stage_role::standalone, default_pp_split, 4, 524288,
+                                            /*fp8_kv=*/true, /*kv_host=*/true, num_sets);
+        const uint64_t exp_host_b = 9ULL * 4ULL * 524288ULL * 528ULL; // 9,965,666,304 B = 9.28125 GiB
+        const uint64_t exp_idx_b  = 9ULL * 4ULL * 524288ULL * 132ULL; // 2,491,416,576 B = 2,376 MiB
+        if (est.host_kv_bytes != exp_host_b || est.idx_bytes_per_card != exp_idx_b) {
+            return fail("mnfl11-cpu: 4x512K host_kv / idx_buf budget mismatch");
+        }
+        const double hot_mib = static_cast<double>(est.kv_bytes_per_card) / (1024.0 * 1024.0);
+        if (hot_mib < 700.0 || hot_mib > 820.0) {
+            return fail("mnfl11-cpu: unexpected 4x512K hot-KV VRAM size: " + std::to_string(hot_mib));
+        }
+        // Resident mode (kv_host=false) must remain 100% unchanged (host_kv_bytes == 0).
+        const auto res = estimate_pool_vram(stage_role::standalone, default_pp_split, 4, 131072, true, false, 0);
+        if (res.host_kv_bytes != 0ULL) {
+            return fail("mnfl11-cpu: resident estimate reported non-zero host_kv_bytes");
+        }
+    }
+
+    // 2. Host reference simulation of the 8-way set-associative wait-free 2-pass cache:
+    //    - Arbitrary non-power-of-2 num_sets = 73 (584 rows)
+    //    - Verify 100% hit on repeat working set, 9th+ same-step set collision overflow spill,
+    //      O(1) reset_slot epoch invalidation, and restore_checkpoint partial [>= exact_pos] invalidation!
+    {
+        constexpr int32_t kSets = 73; // non-power-of-2!
+        constexpr int32_t kWays = kernels::kv_cache_ways;
+        constexpr int32_t kRows = kSets * kWays;
+        std::vector<uint64_t> tags(kRows, 0ULL);
+        std::vector<uint32_t> pin_gen(kRows, 0u);
+        std::array<uint32_t, 8> slot_epoch{};
+        slot_epoch.fill(1u);
+        uint32_t gen = 1u;
+
+        auto lookup_step = [&](const std::vector<std::pair<int32_t, int32_t>> & keys,
+                               int32_t & hits, int32_t & misses, int32_t & overflows) {
+            ++gen;
+            hits = misses = overflows = 0;
+            std::vector<int32_t> phys(keys.size(), -1);
+            // Pass 1: probe hits & pin
+            for (size_t i = 0; i < keys.size(); ++i) {
+                const int32_t  seq  = keys[i].first;
+                const int32_t  pos  = keys[i].second;
+                const uint64_t tag  = kernels::kv_cache_make_tag_host(seq, slot_epoch[static_cast<size_t>(seq)], pos);
+                const int32_t  base = static_cast<int32_t>(kernels::kv_cache_set_hash_host(seq, pos, kSets)) * kWays;
+                for (int32_t w = 0; w < kWays; ++w) {
+                    if (tags[static_cast<size_t>(base + w)] == tag) {
+                        pin_gen[static_cast<size_t>(base + w)] = gen;
+                        phys[i] = base + w;
+                        ++hits;
+                        break;
+                    }
+                }
+            }
+            // Pass 2: claim unpinned ways or spill to overflow
+            for (size_t i = 0; i < keys.size(); ++i) {
+                if (phys[i] >= 0) continue;
+                ++misses;
+                const int32_t  seq  = keys[i].first;
+                const int32_t  pos  = keys[i].second;
+                const uint64_t tag  = kernels::kv_cache_make_tag_host(seq, slot_epoch[static_cast<size_t>(seq)], pos);
+                const int32_t  base = static_cast<int32_t>(kernels::kv_cache_set_hash_host(seq, pos, kSets)) * kWays;
+                int32_t chosen = -1;
+                for (int32_t k = 0; k < kWays; ++k) {
+                    const int32_t way = base + ((static_cast<int32_t>(gen) + static_cast<int32_t>(i) + k) & 7);
+                    if (pin_gen[static_cast<size_t>(way)] != gen) {
+                        pin_gen[static_cast<size_t>(way)] = gen;
+                        tags[static_cast<size_t>(way)]    = tag;
+                        chosen                            = way;
+                        break;
+                    }
+                }
+                if (chosen < 0) {
+                    chosen = kRows + overflows++;
+                }
+                phys[i] = chosen;
+            }
+            // Assert all resolved physical IDs within this step are strictly distinct!
+            std::vector<int32_t> sorted = phys;
+            std::sort(sorted.begin(), sorted.end());
+            for (size_t i = 1; i < sorted.size(); ++i) {
+                if (sorted[i] == sorted[i - 1]) {
+                    overflows = -999999; // signal fatal duplicate phys bug!
+                }
+            }
+        };
+
+        // 2a. Force 12 distinct keys hashing to the SAME set (verify 8 claim ways + 4 spill to overflow, 0 collisions).
+        std::vector<std::pair<int32_t, int32_t>> same_set;
+        for (int32_t p = 0; p < 50000 && static_cast<int32_t>(same_set.size()) < 12; ++p) {
+            if (kernels::kv_cache_set_hash_host(0, p, kSets) == 17u) {
+                same_set.push_back({0, p});
+            }
+        }
+        int32_t h = 0, ms = 0, ov = 0;
+        lookup_step(same_set, h, ms, ov);
+        if (h != 0 || ms != 12 || ov != 4) {
+            return fail("mnfl11-cpu: 12-way same-set spill mismatch (h=" + std::to_string(h) +
+                        " m=" + std::to_string(ms) + " ov=" + std::to_string(ov) + ")");
+        }
+        // Repeat: the 8 cached ways MUST all hit in Pass 1 and stay pinned, while the 4 uncached spill to overflow!
+        lookup_step(same_set, h, ms, ov);
+        if (h != 8 || ms != 4 || ov != 4) {
+            return fail("mnfl11-cpu: Pass-1 pin preservation failed on repeat step");
+        }
+
+        // 2b. Partial checkpoint rewind at pos=7680: keep < 7680 warm, invalidate >= 7680!
+        std::vector<std::pair<int32_t, int32_t>> ckpt_keys = {
+            {1, 100}, {1, 4096}, {1, 7679}, {1, 7680}, {1, 8066}, {1, 524280}
+        };
+        lookup_step(ckpt_keys, h, ms, ov);
+        if (ms != 6 || ov != 0) return fail("mnfl11-cpu: ckpt_keys initial miss mismatch");
+        lookup_step(ckpt_keys, h, ms, ov);
+        if (h != 6 || ms != 0) return fail("mnfl11-cpu: ckpt_keys warm hit mismatch");
+        // Invalidate slot=1, pos >= 7680
+        const uint64_t prefix_mask = (1ULL << 63) | (0xFULL << 59) | (0x7FFFFFFFFULL << 24);
+        const uint64_t want_prefix = (1ULL << 63) | (1ULL << 59) | (static_cast<uint64_t>(slot_epoch[1]) << 24);
+        for (int32_t i = 0; i < kRows; ++i) {
+            if ((tags[static_cast<size_t>(i)] & prefix_mask) == want_prefix &&
+                static_cast<int32_t>(tags[static_cast<size_t>(i)] & 0xFFFFFFULL) >= 7680) {
+                tags[static_cast<size_t>(i)]    = 0ULL;
+                pin_gen[static_cast<size_t>(i)] = 0u;
+            }
+        }
+        lookup_step(ckpt_keys, h, ms, ov);
+        if (h != 3 || ms != 3) {
+            return fail("mnfl11-cpu: restore_checkpoint partial invalidation mismatch (expected 3 hits <7680, 3 misses >=7680)");
+        }
+
+        // 2c. O(1) slot reset epoch bump invalidates ALL 6 keys for slot 1 while preserving slot 0!
+        ++slot_epoch[1];
+        lookup_step(ckpt_keys, h, ms, ov);
+        if (h != 0 || ms != 6) {
+            return fail("mnfl11-cpu: reset_slot O(1) epoch invalidation failed");
+        }
+        lookup_step(std::vector<std::pair<int32_t, int32_t>>(same_set.begin(), same_set.begin() + 8), h, ms, ov);
+        if (h != 8 || ms != 0) {
+            return fail("mnfl11-cpu: reset_slot on slot 1 disturbed slot 0 cached entries");
+        }
+    }
+
+    std::printf("PASS mnfl11-cpu: 4x512K host-KV budget + 8-way non-pow2 cache + overflow spill + 7680 rewind + O(1) epoch reset\n");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char ** argv) {
@@ -1864,6 +2013,7 @@ int main(int argc, char ** argv) {
     if (run_mnfl8 && !test_mnfl8_cpu()) return 1;
     if (run_mnfl9 && !test_mnfl9_cpu()) return 1;
     if (run_mnfl10 && !test_mnfl10_cpu()) return 1;
+    if (run_mnfl11 && !test_mnfl11_cpu()) return 1;
     if (run_load && !test_stage_load(m, dev0, dev1)) return 1;
     if (run_m2a_gpu && !test_m2a_gpu(m, dev0, dev1)) return 1;
 
